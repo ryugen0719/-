@@ -4,7 +4,7 @@ import {
   type LitterCategory,
   type LitterReport,
   type MicroSpotType,
-} from '../types/litter';
+} from '../types/litter.ts';
 
 export interface LatLngPoint {
   lat: number;

@@ -4,6 +4,7 @@ import {
   LITTER_DECISION_QUESTIONS,
   MAX_IMAGE_BYTES,
   parseLitterDecisionAnswers,
+  parseLitterInteractionJson,
   validateClassifyImagePayload,
   type RawDecisionAnswersMap,
 } from './aiLitterDecision';
@@ -221,4 +222,41 @@ test('validateClassifyImagePayload enforces MIME allowlist, base64 format, and 4
     imageBase64: Buffer.alloc(MAX_IMAGE_BYTES + 1024, 0x11).toString('base64'),
   });
   assert.equal(oversized.ok, false);
+});
+
+test('parseLitterInteractionJson parses structured fallback JSON and fences safely', () => {
+  const parsed = parseLitterInteractionJson(`\`\`\`json
+  {
+    "containsLitterProbability": 0.91,
+    "privacyRiskProbability": 0.02,
+    "category": "pet_bottle",
+    "categoryConfidence": 0.88,
+    "spotType": "drain",
+    "spotConfidence": 0.81,
+    "environment": "road",
+    "environmentConfidence": 0.79,
+    "condition": "concentrated",
+    "conditionConfidence": 0.82,
+    "quantityLevel": "low",
+    "quantityConfidence": 0.86,
+    "shotScale": "medium",
+    "nearDrain": true,
+    "hasTrashBin": false,
+    "hasShrubs": false,
+    "hasFence": true
+  }
+  \`\`\``);
+  assert.ok(parsed);
+  assert.equal(parsed.noLitterWarning, false);
+  assert.equal(parsed.privacyWarning, false);
+  assert.equal(parsed.category.value, 'pet_bottle');
+  assert.equal(parsed.spotType.value, 'drain');
+  assert.equal(parsed.environment.value, 'road');
+  assert.equal(parsed.condition.value, 'concentrated');
+  assert.equal(parsed.quantityLevel.value, 'low');
+  assert.equal(parsed.shotScale.value, 'medium');
+  assert.equal(parsed.nearDrain, true);
+  assert.equal(parsed.hasTrashBin, false);
+  assert.equal(parsed.hasFence, true);
+  assert.equal(parseLitterInteractionJson('not json'), null);
 });

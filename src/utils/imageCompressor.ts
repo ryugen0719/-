@@ -80,12 +80,24 @@ async function decodeImageSource(
   }
 }
 
+const IMAGE_FILE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i;
+const HEIC_EXT_RE = /\.(heic|heif)$/i;
+
+export function isLikelyImageFile(file: Pick<File, 'type' | 'name'>): boolean {
+  const mime = (file.type || '').trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  if ((!mime || mime === 'application/octet-stream') && IMAGE_FILE_EXT_RE.test(file.name || '')) {
+    return true;
+  }
+  return false;
+}
+
 export async function compressSurveyPhoto(
   file: File,
   maxDimension = 1200,
   quality = 0.76,
 ): Promise<CompressedImageResult> {
-  if (!file.type.startsWith('image/')) {
+  if (!isLikelyImageFile(file)) {
     throw new Error('画像ファイル（JPEG / PNG / WebP）を選択してください。');
   }
 
@@ -113,7 +125,21 @@ export async function compressSurveyPhoto(
     }
   }
 
-  const decoded = await decodeImageSource(file);
+  let decoded: Awaited<ReturnType<typeof decodeImageSource>>;
+  try {
+    decoded = await decodeImageSource(file);
+  } catch (err) {
+    const isHeic =
+      file.type.toLowerCase().includes('heic') ||
+      file.type.toLowerCase().includes('heif') ||
+      HEIC_EXT_RE.test(file.name || '');
+    if (isHeic) {
+      throw new Error(
+        'HEIC形式の写真をこのブラウザで読み込めませんでした。カメラ撮影またはJPEG/PNG形式でお試しください。',
+      );
+    }
+    throw err;
+  }
   try {
     let { width, height } = decoded;
     if (width > maxDimension || height > maxDimension) {
@@ -133,7 +159,10 @@ export async function compressSurveyPhoto(
     if (!ctx) throw new Error('画像の圧縮処理に対応していないブラウザです。');
 
     ctx.drawImage(decoded.source, 0, 0, width, height);
-    const blob = await canvasToJpegBlob(canvas, quality);
+    let blob = await canvasToJpegBlob(canvas, quality);
+    if (blob.size > 2.4 * 1024 * 1024) {
+      blob = await canvasToJpegBlob(canvas, 0.55);
+    }
 
     // Build a tiny 160px thumbnail for the queue list so 50 photos stay under ~3MB GPU memory
     const thumbMax = 160;

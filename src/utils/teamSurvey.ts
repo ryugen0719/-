@@ -1,10 +1,10 @@
-import type { CleanReasonTagId, LitterReport } from '../types/litter';
+import type { CleanReasonTagId, LitterReport } from '../types/litter.ts';
 import type {
   LatLngPoint,
   RoadSegment,
   SegmentSkipReason,
   SurveyCoveragePlan,
-} from './surveyCoveragePlanner';
+} from './surveyCoveragePlanner.ts';
 
 export type TeamDivisionMode = 'auto_split' | 'free_claim';
 

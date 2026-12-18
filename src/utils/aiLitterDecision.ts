@@ -5,7 +5,7 @@ import type {
   MicroSpotType,
   QuantityLevel,
   ShotScale,
-} from '../types/litter';
+} from '../types/litter.ts';
 
 export const LITTER_PRESENT_THRESHOLD = 0.45;
 export const PRIVACY_RISK_THRESHOLD = 0.5;
@@ -434,4 +434,211 @@ export function validateClassifyImagePayload(
 
 export function formatConfidencePercent(prob: number): string {
   return `${Math.round(clamp01(prob, 0) * 100)}%`;
+}
+
+export const LITTER_INTERACTION_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    containsLitterProbability: {
+      type: 'number',
+      description: 'Probability 0..1 that outdoor discarded litter/trash is visible.',
+    },
+    privacyRiskProbability: {
+      type: 'number',
+      description: 'Probability 0..1 that an identifiable human face or readable vehicle license plate is visible.',
+    },
+    category: {
+      type: 'string',
+      enum: [
+        'pet_bottle',
+        'metal',
+        'glass',
+        'plastic',
+        'plastic_fragment',
+        'tobacco',
+        'paper',
+        'food',
+        'sanitary',
+        'other',
+        'unknown',
+      ],
+    },
+    categoryConfidence: { type: 'number' },
+    spotType: {
+      type: 'string',
+      enum: [
+        'drain',
+        'riverbank',
+        'grass',
+        'fence',
+        'dead_corner',
+        'bench',
+        'vending_bin',
+        'parking_stop',
+        'roadside',
+        'open_ground',
+        'other_spot',
+      ],
+    },
+    spotConfidence: { type: 'number' },
+    environment: {
+      type: 'string',
+      enum: ['river', 'waterway', 'road', 'park', 'school', 'commercial', 'residential', 'other'],
+    },
+    environmentConfidence: { type: 'number' },
+    condition: {
+      type: 'string',
+      enum: ['scattered', 'concentrated', 'piled'],
+    },
+    conditionConfidence: { type: 'number' },
+    quantityLevel: {
+      type: 'string',
+      enum: ['low', 'medium', 'high', 'massive'],
+    },
+    quantityConfidence: { type: 'number' },
+    shotScale: {
+      type: 'string',
+      enum: ['closeup', 'medium', 'wide'],
+    },
+    nearDrain: { type: 'boolean' },
+    hasTrashBin: { type: 'boolean' },
+    hasShrubs: { type: 'boolean' },
+    hasFence: { type: 'boolean' },
+  },
+  required: [
+    'containsLitterProbability',
+    'privacyRiskProbability',
+    'category',
+    'spotType',
+    'environment',
+    'condition',
+    'quantityLevel',
+    'shotScale',
+    'nearDrain',
+    'hasTrashBin',
+    'hasShrubs',
+    'hasFence',
+  ],
+} as const;
+
+const VALID_QUANTITIES = new Set<QuantityLevel>(QUANTITY_LEVEL_ORDER);
+
+export function parseLitterInteractionJson(rawText: string): LitterAiClassification | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const fenced = trimmed.match(/```json\s*([\s\S]*?)\s*```/i)?.[1] ?? trimmed;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(fenced) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const containsLitterProbability = clamp01(
+    typeof parsed.containsLitterProbability === 'number' ? parsed.containsLitterProbability : undefined,
+    0.85,
+  );
+  const privacyRiskProbability = clamp01(
+    typeof parsed.privacyRiskProbability === 'number' ? parsed.privacyRiskProbability : undefined,
+    0.02,
+  );
+
+  const rawCategory = typeof parsed.category === 'string' && VALID_CATEGORIES.has(parsed.category as LitterCategory)
+    ? (parsed.category as LitterCategory)
+    : 'unknown';
+  const catConf = clamp01(typeof parsed.categoryConfidence === 'number' ? parsed.categoryConfidence : undefined, 0.8);
+
+  const rawSpot = typeof parsed.spotType === 'string' && VALID_SPOTS.has(parsed.spotType as MicroSpotType)
+    ? (parsed.spotType as MicroSpotType)
+    : 'other_spot';
+  const spotConf = clamp01(typeof parsed.spotConfidence === 'number' ? parsed.spotConfidence : undefined, 0.78);
+
+  const rawEnv = typeof parsed.environment === 'string' && VALID_ENVIRONMENTS.has(parsed.environment as EnvironmentType)
+    ? (parsed.environment as EnvironmentType)
+    : 'other';
+  const envConf = clamp01(typeof parsed.environmentConfidence === 'number' ? parsed.environmentConfidence : undefined, 0.75);
+
+  const rawCond = typeof parsed.condition === 'string' && VALID_CONDITIONS.has(parsed.condition as LitterCondition)
+    ? (parsed.condition as LitterCondition)
+    : 'scattered';
+  const condConf = clamp01(typeof parsed.conditionConfidence === 'number' ? parsed.conditionConfidence : undefined, 0.78);
+
+  const rawQty = typeof parsed.quantityLevel === 'string' && VALID_QUANTITIES.has(parsed.quantityLevel as QuantityLevel)
+    ? (parsed.quantityLevel as QuantityLevel)
+    : 'low';
+  const qtyConf = clamp01(typeof parsed.quantityConfidence === 'number' ? parsed.quantityConfidence : undefined, 0.78);
+
+  const rawShot = typeof parsed.shotScale === 'string' && VALID_SHOT_SCALES.has(parsed.shotScale as ShotScale)
+    ? (parsed.shotScale as ShotScale)
+    : 'medium';
+
+  const category: FieldDecision<LitterCategory> = {
+    value: rawCategory,
+    confidence: catConf,
+    needsReview: catConf < LOW_CONFIDENCE_THRESHOLD,
+    runnerUp: null,
+  };
+  const spotType: FieldDecision<MicroSpotType> = {
+    value: rawSpot,
+    confidence: spotConf,
+    needsReview: spotConf < LOW_CONFIDENCE_THRESHOLD,
+    runnerUp: null,
+  };
+  const environment: FieldDecision<EnvironmentType> = {
+    value: rawEnv,
+    confidence: envConf,
+    needsReview: envConf < LOW_CONFIDENCE_THRESHOLD,
+    runnerUp: null,
+  };
+  const condition: FieldDecision<LitterCondition> = {
+    value: rawCond,
+    confidence: condConf,
+    needsReview: condConf < LOW_CONFIDENCE_THRESHOLD,
+    runnerUp: null,
+  };
+  const quantityLevel: FieldDecision<QuantityLevel> = {
+    value: rawQty,
+    confidence: qtyConf,
+    needsReview: qtyConf < LOW_CONFIDENCE_THRESHOLD,
+    runnerUp: null,
+  };
+  const shotScale: FieldDecision<ShotScale> = {
+    value: rawShot,
+    confidence: 0.8,
+    needsReview: false,
+    runnerUp: null,
+  };
+
+  const lowConfidenceFields: LitterAiClassification['lowConfidenceFields'] = [];
+  if (category.needsReview) lowConfidenceFields.push('category');
+  if (spotType.needsReview) lowConfidenceFields.push('spotType');
+  if (quantityLevel.needsReview) lowConfidenceFields.push('quantityLevel');
+  if (environment.needsReview) lowConfidenceFields.push('environment');
+  if (condition.needsReview) lowConfidenceFields.push('condition');
+
+  const nearDrain = typeof parsed.nearDrain === 'boolean' ? parsed.nearDrain : undefined;
+  const hasTrashBin = typeof parsed.hasTrashBin === 'boolean' ? parsed.hasTrashBin : undefined;
+  const hasShrubs = typeof parsed.hasShrubs === 'boolean' ? parsed.hasShrubs : undefined;
+  const hasFence = typeof parsed.hasFence === 'boolean' ? parsed.hasFence : undefined;
+
+  return {
+    containsLitterProbability,
+    noLitterWarning: containsLitterProbability < LITTER_PRESENT_THRESHOLD,
+    privacyRiskProbability,
+    privacyWarning: privacyRiskProbability >= PRIVACY_RISK_THRESHOLD,
+    category,
+    spotType,
+    environment,
+    condition,
+    quantityLevel,
+    shotScale,
+    nearDrain,
+    nearDrainProbability: nearDrain === true ? 0.85 : nearDrain === false ? 0.15 : 0.5,
+    hasTrashBin,
+    hasTrashBinProbability: hasTrashBin === true ? 0.85 : hasTrashBin === false ? 0.15 : 0.5,
+    hasShrubs,
+    hasFence,
+    lowConfidenceFields,
+  };
 }

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Images,
   Loader2,
   RefreshCw,
   ShieldAlert,
@@ -88,6 +89,7 @@ export function AiClassificationPanel({
   onApplyRunnerUp,
 }: AiClassificationPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const busy = phase === 'compressing' || phase === 'classifying';
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -97,10 +99,17 @@ export function AiClassificationPanel({
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    if (galleryInputRef.current) {
+      galleryInputRef.current.value = '';
+    }
   };
 
   const triggerPicker = () => {
     fileInputRef.current?.click();
+  };
+
+  const triggerGalleryPicker = () => {
+    galleryInputRef.current?.click();
   };
 
   const pendingReviewItems = classification
@@ -132,15 +141,23 @@ export function AiClassificationPanel({
         accept="image/*"
         capture="environment"
         onChange={handleInputChange}
-        className="hidden"
+        className="sr-only"
+      />
+      <input
+        ref={galleryInputRef}
+        id={`${inputId}-gallery`}
+        type="file"
+        accept="image/*"
+        onChange={handleInputChange}
+        className="sr-only"
       />
 
-      {/* Minimal Single-Row Camera Trigger */}
+      {/* Minimal Single-Row Camera & Gallery Triggers */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm font-bold text-slate-900">写真から自動入力</div>
           <p className="text-xs text-slate-500 mt-0.5">
-            撮影するだけで種類・場所・量・環境を自動入力
+            撮影または写真選択だけで種類・場所・量・環境を自動入力
           </p>
         </div>
 
@@ -166,6 +183,17 @@ export function AiClassificationPanel({
                     ? '撮り直す'
                     : '写真を撮って判定'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={triggerGalleryPicker}
+            disabled={busy}
+            data-testid={`${inputId}-gallery-trigger`}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[48px] text-sm font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap"
+          >
+            <Images className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>写真を選ぶ</span>
           </button>
 
           {photoPreviewUrl && !busy && (

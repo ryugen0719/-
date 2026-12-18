@@ -37,7 +37,7 @@ import {
   type ShotScale,
   type SurveyArea,
 } from '../types/litter';
-import { compressSurveyPhoto } from '../utils/imageCompressor';
+import { compressSurveyPhoto, isLikelyImageFile } from '../utils/imageCompressor';
 import { classifyLitterPhotoBlob } from '../utils/aiClassifyClient';
 import { findNearestSurveyArea } from '../utils/litterAnalytics';
 import {
@@ -497,8 +497,14 @@ export function BulkPhotoRegister({
   };
 
   const enqueueFiles = async (fileList: FileList | File[]) => {
-    const validFiles = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
-    if (validFiles.length === 0) return;
+    const rawFiles = Array.from(fileList);
+    const validFiles = rawFiles.filter((f) => isLikelyImageFile(f));
+    if (validFiles.length === 0) {
+      if (rawFiles.length > 0) {
+        setBatchNotice('画像ファイル（JPEG / PNG / WebP など）を選択してください。');
+      }
+      return;
+    }
 
     // 1. Compute SHA-256 hashes to exclude exact duplicates within batch, active queue, and saved reports
     const hashedFiles: Array<{ file: File; hash: string }> = [];

@@ -6,6 +6,8 @@ interface ClassifyLitterApiResponse {
   error?: string;
 }
 
+const CLASSIFY_TIMEOUT_MS = 45000;
+
 export async function classifyLitterPhotoBlob(
   blob: Blob,
   signal?: AbortSignal,
@@ -15,6 +17,22 @@ export async function classifyLitterPhotoBlob(
     blob.type === 'image/png' || blob.type === 'image/webp' || blob.type === 'image/jpeg'
       ? blob.type
       : 'image/jpeg';
+
+  const timeoutCtrl = new AbortController();
+  let timedOut = false;
+  const timeoutId = globalThis.setTimeout(() => {
+    timedOut = true;
+    timeoutCtrl.abort();
+  }, CLASSIFY_TIMEOUT_MS);
+
+  const forwardAbort = () => timeoutCtrl.abort();
+  if (signal) {
+    if (signal.aborted) {
+      globalThis.clearTimeout(timeoutId);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    signal.addEventListener('abort', forwardAbort, { once: true });
+  }
 
   let response: Response;
   try {
@@ -27,13 +45,19 @@ export async function classifyLitterPhotoBlob(
         imageBase64,
         mimeType,
       }),
-      signal,
+      signal: timeoutCtrl.signal,
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (timedOut && !signal?.aborted) {
+        throw new Error('AI判定がタイムアウトしました。再判定するか、手動で選択してください。');
+      }
       throw err;
     }
     throw new Error('通信エラーが発生しました。ネットワークを確認するか、手動で入力してください。');
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 
   let payload: ClassifyLitterApiResponse = {};

@@ -1,4 +1,10 @@
-import { QUANTITY_META, type LitterReport } from '../types/litter';
+import {
+  QUANTITY_META,
+  type CleanReasonTagId,
+  type LitterCategory,
+  type LitterReport,
+  type MicroSpotType,
+} from '../types/litter';
 
 export interface LatLngPoint {
   lat: number;
@@ -16,6 +22,17 @@ export type SurveyBoundary =
       polygon: LatLngPoint[];
     };
 
+export type SegmentSkipReason = 'construction' | 'private' | 'unsafe' | 'other';
+
+export const SKIP_REASON_LABELS: Record<SegmentSkipReason, string> = {
+  construction: '工事中・通行止め',
+  private: '私道・立入禁止',
+  unsafe: '危険・歩道なし',
+  other: 'その他の理由',
+};
+
+export type SegmentLifecycleStatus = 'unvisited' | 'visited' | 'skipped';
+
 export interface RoadSegment {
   id: string;
   name: string;
@@ -27,10 +44,17 @@ export interface RoadSegment {
   bearingLabel: string;
   visited: boolean;
   visitedAt?: string;
+  skipped?: boolean;
+  skipReason?: SegmentSkipReason;
+  skippedAt?: string;
+  cleanNote?: string;
+  cleanReasonTag?: CleanReasonTagId;
 }
 
 export interface SurveyCoveragePlan {
   id: string;
+  areaGroupId?: string;
+  roundNumber?: number;
   name: string;
   boundary: SurveyBoundary;
   source: 'osm_roads' | 'grid_fallback';
@@ -41,7 +65,7 @@ export interface SurveyCoveragePlan {
   createdAt: string;
 }
 
-export type SegmentBiasStatus = 'unvisited' | 'clean' | 'moderate' | 'hotspot';
+export type SegmentBiasStatus = 'unvisited' | 'skipped' | 'clean' | 'moderate' | 'hotspot';
 
 export interface SegmentBiasStat {
   segmentId: string;
@@ -49,20 +73,31 @@ export interface SegmentBiasStat {
   orderIndex: number;
   lengthMeters: number;
   visited: boolean;
+  skipped: boolean;
+  skipReason?: SegmentSkipReason;
+  cleanNote?: string;
+  cleanReasonTag?: CleanReasonTagId;
   reportCount: number;
   cleanupLoad: number;
   densityPer100m: number;
   status: SegmentBiasStatus;
+  dominantCategory?: LitterCategory;
+  dominantSpotType?: MicroSpotType;
   midpoint: LatLngPoint;
 }
 
 export interface DistributionBiasSummary {
   totalSegments: number;
+  activeSegments: number;
   visitedSegments: number;
+  skippedSegments: number;
   unvisitedSegments: number;
   coveragePct: number;
+  cleanRatePct: number;
   totalLengthMeters: number;
+  activeLengthMeters: number;
   visitedLengthMeters: number;
+  skippedLengthMeters: number;
   cleanSegmentCount: number;
   litteredSegmentCount: number;
   hotspotSegmentCount: number;
@@ -72,7 +107,39 @@ export interface DistributionBiasSummary {
   biasHeadline: string;
   segmentStats: SegmentBiasStat[];
   topHotspots: SegmentBiasStat[];
+  cleanHighlights: SegmentBiasStat[];
   nextUnvisited: RoadSegment | null;
+}
+
+export interface GpsTrailPoint {
+  lat: number;
+  lng: number;
+  timestamp: number;
+  accuracy?: number;
+}
+
+export interface GpsTrailTrackerState {
+  points: GpsTrailPoint[];
+  walkedMeters: number;
+  startedAtMs: number | null;
+  checkpointHits: Record<string, number[]>;
+}
+
+export function createInitialGpsTrailState(): GpsTrailTrackerState {
+  return {
+    points: [],
+    walkedMeters: 0,
+    startedAtMs: null,
+    checkpointHits: {},
+  };
+}
+
+export function getSegmentLifecycleStatus(
+  seg: Pick<RoadSegment, 'visited' | 'skipped'>,
+): SegmentLifecycleStatus {
+  if (seg.skipped) return 'skipped';
+  if (seg.visited) return 'visited';
+  return 'unvisited';
 }
 
 const EARTH_RADIUS_M = 6371000;
@@ -261,7 +328,6 @@ export function splitPolylineIntoSegments(
 ): Omit<RoadSegment, 'orderIndex' | 'bearingLabel'>[] {
   if (coords.length < 2) return [];
 
-  // Keep consecutive sub-chains whose edges touch or lie inside the boundary
   const clippedChains: LatLngPoint[][] = [];
   let current: LatLngPoint[] = [];
 
@@ -297,7 +363,6 @@ export function splitPolylineIntoSegments(
       const next = chain[i];
       let edgeLen = haversineMeters(prev, next);
 
-      // Subdivide very long straight edges smoothly so segments stay ~40-75m
       while (segLen + edgeLen > maxSegmentMeters && edgeLen > 1) {
         const remain = Math.max(15, maxSegmentMeters - segLen);
         const ratio = Math.min(1, remain / edgeLen);
@@ -340,7 +405,6 @@ export function splitPolylineIntoSegments(
         visited: false,
       });
     } else if (output.length > 0 && segPoints.length >= 2) {
-      // Merge tiny tail (<10m) into previous segment of the same chain
       const last = output[output.length - 1];
       last.points = [...last.points, ...segPoints.slice(1)];
       last.lengthMeters = Math.round(polylineLengthMeters(last.points));
@@ -352,9 +416,9 @@ export function splitPolylineIntoSegments(
 }
 
 /**
- * Orders road segments into a continuous complete-coverage walking tour
- * using nearest-endpoint greedy traversal (reversing segment orientation when needed)
- * so investigators cover every street in the boundary with minimal backtracking.
+ * Orders road segments into a continuous complete-coverage walking tour.
+ * Strongly prioritizes connected intersection chains (<= 18m gap) and same-street continuation
+ * before jumping to nearby streets, minimizing backtracking and awkward cross-block jumps.
  */
 export function orderSegmentsForCompleteCoverage(
   rawSegments: readonly Omit<RoadSegment, 'orderIndex' | 'bearingLabel'>[],
@@ -379,7 +443,6 @@ export function orderSegmentsForCompleteCoverage(
   const remaining = deduped.map((s) => ({ ...s, points: [...s.points] }));
   const ordered: RoadSegment[] = [];
 
-  // Pick initial segment closest to startPoint (or northernmost/westernmost edge for clean sweep)
   let currentPos: LatLngPoint;
   if (startPoint) {
     currentPos = startPoint;
@@ -394,22 +457,39 @@ export function orderSegmentsForCompleteCoverage(
     currentPos = bestStart;
   }
 
+  let prevStreetName: string | null = null;
+
   while (remaining.length > 0) {
     let bestIdx = 0;
-    let bestDist = Infinity;
+    let bestScore = Infinity;
     let shouldReverse = false;
 
     for (let i = 0; i < remaining.length; i++) {
-      const pts = remaining[i].points;
+      const cand = remaining[i];
+      const pts = cand.points;
       const dStart = haversineMeters(currentPos, pts[0]);
       const dEnd = haversineMeters(currentPos, pts[pts.length - 1]);
-      if (dStart < bestDist) {
-        bestDist = dStart;
+
+      const scoreFor = (dist: number) => {
+        let score = dist;
+        // Prefer directly connected intersection segments over jumping across blocks
+        if (dist <= 18) score -= 35;
+        // Prefer staying on the same named road when connected
+        if (dist <= 22 && prevStreetName && cand.name === prevStreetName) {
+          score -= 10;
+        }
+        return score;
+      };
+
+      const startScore = scoreFor(dStart);
+      if (startScore < bestScore) {
+        bestScore = startScore;
         bestIdx = i;
         shouldReverse = false;
       }
-      if (dEnd < bestDist) {
-        bestDist = dEnd;
+      const endScore = scoreFor(dEnd);
+      if (endScore < bestScore) {
+        bestScore = endScore;
         bestIdx = i;
         shouldReverse = true;
       }
@@ -428,9 +508,39 @@ export function orderSegmentsForCompleteCoverage(
     });
 
     currentPos = finalPoints[finalPoints.length - 1];
+    prevStreetName = picked.name;
   }
 
   return ordered;
+}
+
+/**
+ * Re-orders only the remaining unvisited (and non-skipped) segments starting from the investigator's
+ * current GPS position or chosen start point while keeping already completed/skipped segments intact.
+ */
+export function reorderRemainingSegmentsFromPoint(
+  plan: SurveyCoveragePlan,
+  startPoint: LatLngPoint,
+): SurveyCoveragePlan {
+  const doneOrSkipped = plan.segments.filter((s) => s.visited || s.skipped);
+  const todo = plan.segments.filter((s) => !s.visited && !s.skipped);
+  if (todo.length <= 1) return plan;
+
+  const reorderedTodo = orderSegmentsForCompleteCoverage(
+    todo.map(({ orderIndex: _o, bearingLabel: _b, ...rest }) => rest),
+    startPoint,
+  );
+
+  // Place completed/skipped segments first in their existing order, followed by newly optimized remaining path
+  const merged: RoadSegment[] = [
+    ...doneOrSkipped.map((s, idx) => ({ ...s, orderIndex: idx + 1 })),
+    ...reorderedTodo.map((s, idx) => ({ ...s, orderIndex: doneOrSkipped.length + idx + 1 })),
+  ];
+
+  return {
+    ...plan,
+    segments: merged,
+  };
 }
 
 export function buildOverpassRoadQuery(boundary: SurveyBoundary): string {
@@ -460,10 +570,6 @@ export interface OverpassResponseLike {
   }>;
 }
 
-/**
- * Generates deterministic boustrophedon (lawnmower) sweep transects inside the boundary
- * as a reliable fallback when no mapped OSM streets exist or Overpass is temporarily unreachable.
- */
 export function buildFallbackGridSegments(
   boundary: SurveyBoundary,
   spacingMeters = 55,
@@ -507,6 +613,8 @@ export function buildCoveragePlanFromOverpass(params: {
   boundary: SurveyBoundary;
   name?: string;
   startPoint?: LatLngPoint;
+  areaGroupId?: string;
+  roundNumber?: number;
 }): SurveyCoveragePlan {
   const elements = params.overpass.elements ?? [];
   const nodeMap = new Map<number, LatLngPoint>();
@@ -558,17 +666,18 @@ export function buildCoveragePlanFromOverpass(params: {
     sourceNote = '範囲内に歩道・道路データが見つからなかったため、エリア網羅ルートを自動生成しました。';
   }
 
-  // Cap at 85 segments so rendering and navigation remain snappy even in dense urban blocks
   if (segments.length > 85) {
     segments = segments.slice(0, 85).map((s, idx) => ({ ...s, orderIndex: idx + 1 }));
   }
 
   const totalLengthMeters = segments.reduce((sum, s) => sum + s.lengthMeters, 0);
-  // Survey walking pace ~3.0 km/h (50 m/min) accounting for stopping to photograph litter
   const estimatedWalkMinutes = Math.max(3, Math.round(totalLengthMeters / 50));
+  const planId = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   return {
-    id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: planId,
+    areaGroupId: params.areaGroupId ?? `area-grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    roundNumber: params.roundNumber ?? 1,
     name:
       params.name?.trim() ||
       (params.boundary.mode === 'radius'
@@ -674,7 +783,7 @@ export function markSegmentsVisitedNearPoint(
 ): { plan: SurveyCoveragePlan; newlyVisitedCount: number } {
   let newlyVisitedCount = 0;
   const nextSegments = plan.segments.map((seg) => {
-    if (seg.visited) return seg;
+    if (seg.visited || seg.skipped) return seg;
     const dist = pointToPolylineDistanceMeters(gpsPoint, seg.points);
     if (dist <= thresholdMeters) {
       newlyVisitedCount += 1;
@@ -693,9 +802,144 @@ export function markSegmentsVisitedNearPoint(
 }
 
 /**
+ * High-accuracy GPS trail & checkpoint tracker.
+ * Prevents single-point intersection false positives by requiring the investigator to pass
+ * at least 2 distinct checkpoints (start/mid/end) along a road segment (>= 32m)
+ * or approach midpoint directly on short segments (< 32m).
+ */
+export function appendGpsTrailPoint(
+  tracker: GpsTrailTrackerState,
+  plan: SurveyCoveragePlan,
+  sample: GpsTrailPoint,
+  options?: {
+    checkpointRadiusMeters?: number;
+    maxAccuracyMeters?: number;
+    nowIso?: string;
+  },
+): {
+  tracker: GpsTrailTrackerState;
+  plan: SurveyCoveragePlan;
+  newlyVisitedIds: string[];
+  acceptedPoint: boolean;
+} {
+  const maxAccuracy = options?.maxAccuracyMeters ?? 55;
+  const checkpointRadius = options?.checkpointRadiusMeters ?? 20;
+  const nowIso = options?.nowIso ?? new Date(sample.timestamp).toISOString();
+
+  if (typeof sample.accuracy === 'number' && sample.accuracy > maxAccuracy) {
+    return { tracker, plan, newlyVisitedIds: [], acceptedPoint: false };
+  }
+
+  const prev = tracker.points[tracker.points.length - 1];
+  let stepMeters = 0;
+  let shouldAppendPoint = true;
+
+  if (prev) {
+    stepMeters = haversineMeters(prev, sample);
+    const dtSec = Math.max(0.5, (sample.timestamp - prev.timestamp) / 1000);
+    // Reject GPS teleport spikes (> 25 m/s = 90 km/h while walking)
+    if (stepMeters > 60 && stepMeters / dtSec > 25) {
+      return { tracker, plan, newlyVisitedIds: [], acceptedPoint: false };
+    }
+    if (stepMeters < 4) {
+      shouldAppendPoint = false;
+    }
+  }
+
+  const nextPoints = shouldAppendPoint
+    ? [...tracker.points, sample].slice(-600)
+    : tracker.points;
+  const nextWalkedMeters = shouldAppendPoint
+    ? tracker.walkedMeters + (prev ? stepMeters : 0)
+    : tracker.walkedMeters;
+
+  const nextHits: Record<string, number[]> = { ...tracker.checkpointHits };
+  const newlyVisitedIds: string[] = [];
+
+  const nextSegments = plan.segments.map((seg) => {
+    if (seg.visited || seg.skipped || seg.points.length === 0) return seg;
+
+    const checkpoints: LatLngPoint[] = [
+      seg.points[0],
+      seg.midpoint,
+      seg.points[seg.points.length - 1],
+    ];
+
+    const existing = new Set<number>(nextHits[seg.id] ?? []);
+    let hitChanged = false;
+
+    for (let cpIdx = 0; cpIdx < checkpoints.length; cpIdx++) {
+      const dist = haversineMeters(sample, checkpoints[cpIdx]);
+      if (dist <= checkpointRadius) {
+        if (!existing.has(cpIdx)) {
+          existing.add(cpIdx);
+          hitChanged = true;
+        }
+      }
+    }
+
+    if (hitChanged) {
+      nextHits[seg.id] = Array.from(existing).sort((a, b) => a - b);
+    }
+
+    // Completion condition:
+    // - Segment >= 32m: at least 2 distinct checkpoints passed (e.g. start+mid or mid+end)
+    // - Short segment < 32m: midpoint passed directly within tighter 16m radius, or >= 2 checkpoints
+    const hitMidTight = haversineMeters(sample, seg.midpoint) <= 16;
+    const completed =
+      existing.size >= 2 || (seg.lengthMeters < 32 && hitMidTight);
+
+    if (completed) {
+      newlyVisitedIds.push(seg.id);
+      return { ...seg, visited: true, visitedAt: nowIso };
+    }
+    return seg;
+  });
+
+  const nextTracker: GpsTrailTrackerState = {
+    points: nextPoints,
+    walkedMeters: Math.round(nextWalkedMeters),
+    startedAtMs: tracker.startedAtMs ?? sample.timestamp,
+    checkpointHits: nextHits,
+  };
+
+  const nextPlan =
+    newlyVisitedIds.length > 0 ? { ...plan, segments: nextSegments } : plan;
+
+  return {
+    tracker: nextTracker,
+    plan: nextPlan,
+    newlyVisitedIds,
+    acceptedPoint: true,
+  };
+}
+
+/**
+ * Finds the nearest road segment in a plan to a given point (used to auto-link quick logs to streets).
+ */
+export function findClosestSegmentForPoint(
+  plan: SurveyCoveragePlan,
+  point: LatLngPoint,
+  maxRadiusMeters = 35,
+): RoadSegment | null {
+  let best: RoadSegment | null = null;
+  let bestDist = maxRadiusMeters;
+  for (const seg of plan.segments) {
+    if (seg.skipped) continue;
+    const d = pointToPolylineDistanceMeters(point, seg.points);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = seg;
+    }
+  }
+  return best;
+}
+
+/**
  * Computes spatial distribution bias strictly distinguishing:
  * - Visited clean streets (0 litter confirmed)
  * - Visited littered / hotspot streets
+ * - Skipped unreachable streets (excluded from denominator!)
  * - Unvisited streets (excluded from denominator so gaps don't distort bias!)
  */
 export function computeDistributionBias(
@@ -705,56 +949,95 @@ export function computeDistributionBias(
 ): DistributionBiasSummary {
   const activeReports = reports.filter((r) => r.status !== 'archived');
 
-  // Assign each report to its single closest road segment within matchRadiusMeters
-  // so a report at an intersection is never double-counted across multiple streets.
-  const matchedBySeg = new Map<string, { count: number; load: number }>();
+  const matchedBySeg = new Map<
+    string,
+    {
+      count: number;
+      load: number;
+      categories: Map<LitterCategory, number>;
+      spots: Map<MicroSpotType, number>;
+    }
+  >();
 
   for (const rep of activeReports) {
     const repPt = { lat: rep.latitude, lng: rep.longitude };
     let bestSegId: string | null = null;
-    let bestDist = matchRadiusMeters;
-    for (const seg of plan.segments) {
-      const d = pointToPolylineDistanceMeters(repPt, seg.points);
-      if (d <= bestDist) {
-        bestDist = d;
-        bestSegId = seg.id;
+    if (rep.segmentId && plan.segments.some((s) => s.id === rep.segmentId && !s.skipped)) {
+      bestSegId = rep.segmentId;
+    } else {
+      let bestDist = matchRadiusMeters;
+      for (const seg of plan.segments) {
+        if (seg.skipped) continue;
+        const d = pointToPolylineDistanceMeters(repPt, seg.points);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestSegId = seg.id;
+        }
       }
     }
     if (bestSegId) {
-      const prev = matchedBySeg.get(bestSegId) ?? { count: 0, load: 0 };
+      const prev = matchedBySeg.get(bestSegId) ?? {
+        count: 0,
+        load: 0,
+        categories: new Map<LitterCategory, number>(),
+        spots: new Map<MicroSpotType, number>(),
+      };
       const weight = QUANTITY_META[rep.quantityLevel]?.weight ?? 1;
-      matchedBySeg.set(bestSegId, {
-        count: prev.count + 1,
-        load: prev.load + weight,
-      });
+      prev.count += 1;
+      prev.load += weight;
+      prev.categories.set(rep.category, (prev.categories.get(rep.category) ?? 0) + 1);
+      if (rep.spotType) {
+        prev.spots.set(rep.spotType, (prev.spots.get(rep.spotType) ?? 0) + 1);
+      }
+      matchedBySeg.set(bestSegId, prev);
     }
   }
 
   let visitedSegments = 0;
+  let skippedSegments = 0;
   let visitedLengthMeters = 0;
+  let skippedLengthMeters = 0;
   let totalLengthMeters = 0;
   let cleanSegmentCount = 0;
   let litteredSegmentCount = 0;
   let hotspotSegmentCount = 0;
   let totalMatchedReports = 0;
 
+  const topKey = <T extends string>(map: Map<T, number>): T | undefined => {
+    let best: T | undefined;
+    let bestVal = 0;
+    for (const [k, v] of map.entries()) {
+      if (v > bestVal) {
+        bestVal = v;
+        best = k;
+      }
+    }
+    return best;
+  };
+
   const segmentStats: SegmentBiasStat[] = plan.segments.map((seg) => {
     totalLengthMeters += seg.lengthMeters;
-    const matched = matchedBySeg.get(seg.id) ?? { count: 0, load: 0 };
+    const matched = matchedBySeg.get(seg.id);
+    const count = matched?.count ?? 0;
+    const load = matched?.load ?? 0;
     const densityPer100m =
-      seg.lengthMeters > 0 ? Number(((matched.count / seg.lengthMeters) * 100).toFixed(2)) : 0;
+      seg.lengthMeters > 0 ? Number(((count / seg.lengthMeters) * 100).toFixed(2)) : 0;
 
     let status: SegmentBiasStatus;
-    if (!seg.visited) {
+    if (seg.skipped) {
+      status = 'skipped';
+      skippedSegments += 1;
+      skippedLengthMeters += seg.lengthMeters;
+    } else if (!seg.visited) {
       status = 'unvisited';
     } else {
       visitedSegments += 1;
       visitedLengthMeters += seg.lengthMeters;
-      totalMatchedReports += matched.count;
-      if (matched.count === 0) {
+      totalMatchedReports += count;
+      if (count === 0) {
         status = 'clean';
         cleanSegmentCount += 1;
-      } else if (matched.count >= 3 || matched.load >= 5 || densityPer100m >= 4) {
+      } else if (count >= 3 || load >= 5 || densityPer100m >= 4) {
         status = 'hotspot';
         litteredSegmentCount += 1;
         hotspotSegmentCount += 1;
@@ -769,25 +1052,36 @@ export function computeDistributionBias(
       name: seg.name,
       orderIndex: seg.orderIndex,
       lengthMeters: seg.lengthMeters,
-      visited: seg.visited,
-      reportCount: matched.count,
-      cleanupLoad: Number(matched.load.toFixed(1)),
+      visited: Boolean(seg.visited && !seg.skipped),
+      skipped: Boolean(seg.skipped),
+      skipReason: seg.skipReason,
+      cleanNote: seg.cleanNote,
+      cleanReasonTag: seg.cleanReasonTag,
+      reportCount: count,
+      cleanupLoad: Number(load.toFixed(1)),
       densityPer100m,
       status,
+      dominantCategory: matched ? topKey(matched.categories) : undefined,
+      dominantSpotType: matched ? topKey(matched.spots) : undefined,
       midpoint: seg.midpoint,
     };
   });
 
   const totalSegments = plan.segments.length;
-  const unvisitedSegments = totalSegments - visitedSegments;
+  const activeSegments = Math.max(0, totalSegments - skippedSegments);
+  const activeLengthMeters = Math.max(0, totalLengthMeters - skippedLengthMeters);
+  const unvisitedSegments = Math.max(0, activeSegments - visitedSegments);
   const coveragePct =
-    totalLengthMeters > 0 ? Math.round((visitedLengthMeters / totalLengthMeters) * 100) : 0;
+    activeLengthMeters > 0
+      ? Math.min(100, Math.round((visitedLengthMeters / activeLengthMeters) * 100))
+      : 0;
+  const cleanRatePct =
+    visitedSegments > 0 ? Math.round((cleanSegmentCount / visitedSegments) * 100) : 0;
   const reportsPer100m =
     visitedLengthMeters > 0
       ? Number(((totalMatchedReports / visitedLengthMeters) * 100).toFixed(2))
       : 0;
 
-  // Pareto Top-20% Concentration Share among visited segments
   const visitedStats = segmentStats.filter((s) => s.visited);
   const totalVisitedLoad = visitedStats.reduce((sum, s) => sum + s.cleanupLoad, 0);
   let paretoTop20SharePct: number | null = null;
@@ -817,15 +1111,29 @@ export function computeDistributionBias(
     .sort((a, b) => b.cleanupLoad - a.cleanupLoad || b.reportCount - a.reportCount)
     .slice(0, 5);
 
-  const nextUnvisited = plan.segments.find((s) => !s.visited) ?? null;
+  const cleanHighlights = [...visitedStats]
+    .filter((s) => s.status === 'clean')
+    .sort((a, b) => {
+      const aHasNote = a.cleanNote || a.cleanReasonTag ? 1 : 0;
+      const bHasNote = b.cleanNote || b.cleanReasonTag ? 1 : 0;
+      return bHasNote - aHasNote || b.lengthMeters - a.lengthMeters;
+    })
+    .slice(0, 5);
+
+  const nextUnvisited = plan.segments.find((s) => !s.visited && !s.skipped) ?? null;
 
   return {
     totalSegments,
+    activeSegments,
     visitedSegments,
+    skippedSegments,
     unvisitedSegments,
     coveragePct,
+    cleanRatePct,
     totalLengthMeters,
+    activeLengthMeters,
     visitedLengthMeters,
+    skippedLengthMeters,
     cleanSegmentCount,
     litteredSegmentCount,
     hotspotSegmentCount,
@@ -835,6 +1143,7 @@ export function computeDistributionBias(
     biasHeadline,
     segmentStats,
     topHotspots,
+    cleanHighlights,
     nextUnvisited,
   };
 }

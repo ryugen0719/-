@@ -5,6 +5,7 @@ import {
   Link2,
   Loader2,
   LogOut,
+  QrCode,
   Shuffle,
   UserPlus,
   Users,
@@ -31,6 +32,7 @@ export interface TeamSurveyPanelProps {
   onLeaveRoom: () => void;
   onAutoSplit: () => Promise<void>;
   onSetFreeClaim: () => Promise<void>;
+  onOpenQrModal?: () => void;
 }
 
 export function TeamSurveyPanel({
@@ -50,6 +52,7 @@ export function TeamSurveyPanel({
   onLeaveRoom,
   onAutoSplit,
   onSetFreeClaim,
+  onOpenQrModal,
 }: TeamSurveyPanelProps) {
   const [joinOpen, setJoinOpen] = useState(Boolean(pendingInviteCode || defaultJoinExpanded));
   const [createOpen, setCreateOpen] = useState(false);
@@ -83,7 +86,6 @@ export function TeamSurveyPanel({
       setCopiedType(kind);
       window.setTimeout(() => setCopiedType(null), 2200);
     } catch {
-      // Fallback for non-secure contexts
       const input = document.createElement('input');
       input.value = text;
       document.body.appendChild(input);
@@ -147,25 +149,40 @@ export function TeamSurveyPanel({
           </button>
         </div>
 
-        {/* Invite URL Copy Button */}
-        <button
-          type="button"
-          data-testid="copy-invite-link-btn"
-          onClick={() => void handleCopy('link')}
-          className="w-full inline-flex items-center justify-center gap-1.5 py-2 min-h-[36px] text-xs font-semibold text-teal-900 bg-white border border-teal-300 hover:bg-teal-50 rounded-lg transition-colors"
-        >
-          {copiedType === 'link' ? (
-            <>
-              <Check className="w-3.5 h-3.5 text-emerald-600" />
-              招待リンクをコピーしました
-            </>
-          ) : (
-            <>
-              <Link2 className="w-3.5 h-3.5 text-teal-700" />
-              招待リンクをコピーして仲間に共有
-            </>
+        {/* Invite QR & URL Share Row */}
+        <div className="grid grid-cols-2 gap-1.5">
+          {onOpenQrModal && (
+            <button
+              type="button"
+              data-testid="open-team-qr-btn"
+              onClick={onOpenQrModal}
+              className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[38px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <QrCode className="w-3.5 h-3.5 shrink-0" />
+              招待QRを表示
+            </button>
           )}
-        </button>
+          <button
+            type="button"
+            data-testid="copy-invite-link-btn"
+            onClick={() => void handleCopy('link')}
+            className={`${
+              onOpenQrModal ? '' : 'col-span-2'
+            } inline-flex items-center justify-center gap-1.5 py-2 min-h-[38px] text-xs font-semibold text-teal-900 bg-white border border-teal-300 hover:bg-teal-50 rounded-lg transition-colors whitespace-nowrap`}
+          >
+            {copiedType === 'link' ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                コピー済
+              </>
+            ) : (
+              <>
+                <Link2 className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                リンクをコピー
+              </>
+            )}
+          </button>
+        </div>
 
         {/* Route Division Controls */}
         <div className="space-y-1.5">
@@ -201,11 +218,11 @@ export function TeamSurveyPanel({
           <p className="text-[10px] text-slate-500 leading-relaxed">
             {room.divisionMode === 'auto_split'
               ? '未調査の道路をメンバー人数で重複なく均等割り当てしています（途中参加でも自動再配分）。'
-              : '地図やリストの道路をタップすると各自が踏破・担当を記録でき、全員にリアルタイム同期されます。'}
+              : '地図やリストの道路をタップすると各自が踏破・スキップを記録でき、全員にリアルタイム同期されます。'}
           </p>
         </div>
 
-        {/* Member Roster */}
+        {/* Member Roster with Live Progress Bars */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[11px] text-slate-600">
             <span className="font-semibold text-slate-700">参加メンバー</span>
@@ -225,37 +242,49 @@ export function TeamSurveyPanel({
           >
             {memberStats.map((m) => {
               const isSelf = m.memberId === currentMemberId;
+              const denom = Math.max(1, m.assignedTotal || m.completedSegments);
+              const pct = Math.min(100, Math.round((m.completedSegments / denom) * 100));
               return (
                 <li
                   key={m.memberId}
-                  className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                  className="px-2.5 py-2 space-y-1 text-[11px]"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-white"
-                      style={{ backgroundColor: m.color }}
-                    />
-                    <span className="font-semibold text-slate-900 truncate">
-                      {m.displayName}
-                      {isSelf && (
-                        <span className="ml-1 text-[10px] font-medium text-teal-700">
-                          (あなた)
-                        </span>
-                      )}
-                    </span>
-                    <span
-                      className={`text-[10px] shrink-0 ${
-                        m.online ? 'text-emerald-600' : 'text-slate-400'
-                      }`}
-                    >
-                      {m.online ? '●' : '○'}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-white"
+                        style={{ backgroundColor: m.color }}
+                      />
+                      <span className="font-semibold text-slate-900 truncate">
+                        {m.displayName}
+                        {isSelf && (
+                          <span className="ml-1 text-[10px] font-medium text-teal-700">
+                            (あなた)
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className={`text-[10px] shrink-0 ${
+                          m.online ? 'text-emerald-600' : 'text-slate-400'
+                        }`}
+                      >
+                        {m.online ? '接続中' : '待機'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                      踏破 {m.completedSegments}
+                      {m.assignedRemaining > 0 ? ` · 残${m.assignedRemaining}` : ''}
+                      {m.reportCount > 0 ? ` · 発見${m.reportCount}` : ''}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-                    踏破 {m.completedSegments}
-                    {m.assignedRemaining > 0 ? ` · 残${m.assignedRemaining}` : ''}
-                    {m.reportCount > 0 ? ` · 発見${m.reportCount}` : ''}
-                  </div>
+                  {(m.assignedTotal > 0 || m.completedSegments > 0) && (
+                    <div className="h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{ width: `${pct}%`, backgroundColor: m.color }}
+                      />
+                    </div>
+                  )}
                 </li>
               );
             })}

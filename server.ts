@@ -212,12 +212,24 @@ async function startServer() {
       overpassJson = null;
     }
 
+    const rawBody = req.body as { areaGroupId?: unknown; roundNumber?: unknown } | undefined;
+    const areaGroupId =
+      typeof rawBody?.areaGroupId === 'string' && rawBody.areaGroupId.trim().length > 0
+        ? rawBody.areaGroupId.trim().slice(0, 64)
+        : undefined;
+    const roundNumber =
+      typeof rawBody?.roundNumber === 'number' && Number.isFinite(rawBody.roundNumber) && rawBody.roundNumber >= 1
+        ? Math.round(rawBody.roundNumber)
+        : 1;
+
     if (overpassJson) {
       const plan = buildCoveragePlanFromOverpass({
         overpass: overpassJson,
         boundary: validated.boundary,
         name: validated.name,
         startPoint: validated.startPoint,
+        areaGroupId,
+        roundNumber,
       });
       res.json({ plan });
       return;
@@ -228,6 +240,9 @@ async function startServer() {
     res.json({
       plan: {
         id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        areaGroupId:
+          areaGroupId ?? `area-grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        roundNumber,
         name:
           validated.name ||
           (validated.boundary.mode === 'radius'

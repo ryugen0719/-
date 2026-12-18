@@ -27,7 +27,14 @@ import {
 } from 'firebase/firestore';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { LitterReport, SurveyArea, SurveySession, UserProfile } from '../types/litter';
+import type {
+  LitterReport,
+  SurveyArea,
+  SurveyContextTagId,
+  SurveySession,
+  UserProfile,
+} from '../types/litter';
+import type { InquirySummaryDraft, SavedSurveyRecord } from '../utils/surveyInquiryReport';
 import { generateAnonymousId } from '../utils/litterAnalytics';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -35,6 +42,7 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const ADMIN_BOOTSTRAP_EMAIL = 'taach_7@hotmail.com';
 
@@ -108,54 +116,200 @@ void testConnection();
 export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
 export const logOutUser = () => signOut(auth);
 
+export function formatFirebaseAuthError(err: unknown): {
+  code: string;
+  message: string;
+  isCancelled?: boolean;
+} {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+
+  if (code === 'auth/popup-closed-by-user') {
+    return {
+      code,
+      isCancelled: true,
+      message: 'Googleログイン画面が閉じられました。もう一度お試しください。',
+    };
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return {
+      code,
+      isCancelled: true,
+      message: '前回のログイン画面と重複したためキャンセルされました。もう一度押してください。',
+    };
+  }
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      message:
+        'ブラウザによりログインのポップアップがブロックされました。ポップアップを許可するか、アプリを新しいタブで開いてからログインしてください。',
+    };
+  }
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    return {
+      code,
+      message: `このドメイン（${host || '現在のURL'}）はFirebaseの承認済みドメインに登録されていません。Firebase ConsoleのAuthentication設定でドメインを追加してください。`,
+    };
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return {
+      code,
+      message:
+        'FirebaseプロジェクトでGoogleログインが無効になっています。Firebase ConsoleのAuthenticationでGoogleプロバイダを有効にしてください。',
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return {
+      code,
+      message: 'ネットワーク接続を確認してから、もう一度ログインをお試しください。',
+    };
+  }
+  if (code === 'auth/web-storage-unsupported' || code === 'auth/internal-error') {
+    return {
+      code,
+      message:
+        'ブラウザのCookie・ストレージ制限によりプレビュー枠内でログインできない可能性があります。アプリを新しいタブで開いてお試しください。',
+    };
+  }
+  return {
+    code: code || 'unknown',
+    message: code
+      ? `ログインに失敗しました（${code}）。ポップアップ許可や新しいタブでのアクセスをお試しください。`
+      : `ログインに失敗しました（${rawMessage.slice(0, 100)}）。時間をおいて再度お試しください。`,
+  };
+}
+
 function toIsoString(val: unknown): string {
   if (val instanceof Timestamp) return val.toDate().toISOString();
   if (typeof val === 'string') return val;
   return new Date().toISOString();
 }
 
-export async function ensureUserProfile(user: User): Promise<UserProfile> {
-  const userPath = `users/${user.uid}`;
-  const isBootstrapAdmin =
-    Boolean(user.emailVerified) && user.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL;
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const VALID_CONTEXT_TAGS = new Set<SurveyContextTagId>([
+  'no_bin',
+  'vending_near',
+  'wind_trap',
+  'school_route',
+  'blind_spot',
+  'drain_risk',
+]);
+
+function sanitizeSafeId(value: string | undefined, maxLen = 64): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, maxLen);
+  return cleaned.length > 0 && VALID_ID_REGEX.test(cleaned) ? cleaned : undefined;
+}
+
+function sanitizeContextTags(tags: readonly SurveyContextTagId[] | undefined): SurveyContextTagId[] | undefined {
+  if (!Array.isArray(tags) || tags.length === 0) return undefined;
+  const unique: SurveyContextTagId[] = [];
+  for (const t of tags) {
+    if (VALID_CONTEXT_TAGS.has(t) && !unique.includes(t)) {
+      unique.push(t);
+      if (unique.length >= 6) break;
+    }
+  }
+  return unique.length > 0 ? unique : undefined;
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object' && !(value instanceof Timestamp)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+const inFlightUserProfiles = new Map<string, Promise<UserProfile>>();
+
+async function ensureUserProfileInternal(user: User): Promise<UserProfile> {
+  const isExactBootstrapAdmin =
+    Boolean(user.emailVerified) && user.email === ADMIN_BOOTSTRAP_EMAIL;
+  const fallbackProfile: UserProfile = {
+    uid: user.uid,
+    displayName: (user.displayName || '調査参加者').trim().slice(0, 60) || '調査参加者',
+    anonymousId: generateAnonymousId(user.uid),
+    role: isExactBootstrapAdmin ? 'admin' : 'participant',
+    email: user.email ?? undefined,
+    createdAt: new Date().toISOString(),
+  };
 
   try {
     const snap = await getDoc(doc(db, 'users', user.uid));
     if (snap.exists()) {
       const data = snap.data();
       if (user.email) {
-        await setDoc(doc(db, 'users', user.uid, 'private', 'account'), {
-          email: user.email.slice(0, 200),
-          updatedAt: serverTimestamp(),
-        });
+        try {
+          await setDoc(doc(db, 'users', user.uid, 'private', 'account'), {
+            email: user.email.slice(0, 200),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (privErr) {
+          console.warn('Skipped private account sync:', privErr);
+        }
       }
       return {
         uid: user.uid,
-        displayName: String(data.displayName ?? user.displayName ?? '調査参加者'),
-        anonymousId: String(data.anonymousId ?? generateAnonymousId(user.uid)),
-        role: isBootstrapAdmin ? 'admin' : data.role === 'admin' ? 'admin' : 'participant',
+        displayName: String(data.displayName ?? fallbackProfile.displayName),
+        anonymousId: String(data.anonymousId ?? fallbackProfile.anonymousId),
+        role: isExactBootstrapAdmin ? 'admin' : data.role === 'admin' ? 'admin' : 'participant',
         email: user.email ?? undefined,
         createdAt: toIsoString(data.createdAt),
       };
     }
 
-    const displayName = (user.displayName || '調査参加者').trim().slice(0, 60);
-    const anonymousId = generateAnonymousId(user.uid);
-    const role = isBootstrapAdmin ? 'admin' : 'participant';
+    const displayName = fallbackProfile.displayName;
+    const anonymousId = fallbackProfile.anonymousId;
+    let role: 'admin' | 'participant' = isExactBootstrapAdmin ? 'admin' : 'participant';
 
-    await setDoc(doc(db, 'users', user.uid), {
-      uid: user.uid,
-      displayName,
-      anonymousId,
-      role,
-      createdAt: serverTimestamp(),
-    });
+    try {
+      await setDoc(doc(db, 'users', user.uid), {
+        uid: user.uid,
+        displayName,
+        anonymousId,
+        role,
+        createdAt: serverTimestamp(),
+      });
+    } catch (createErr) {
+      // If bootstrap admin create fails (e.g. email case/verification mismatch), retry as participant
+      if (role === 'admin') {
+        role = 'participant';
+        await setDoc(doc(db, 'users', user.uid), {
+          uid: user.uid,
+          displayName,
+          anonymousId,
+          role,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        throw createErr;
+      }
+    }
 
     if (user.email) {
-      await setDoc(doc(db, 'users', user.uid, 'private', 'account'), {
-        email: user.email.slice(0, 200),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(doc(db, 'users', user.uid, 'private', 'account'), {
+          email: user.email.slice(0, 200),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (privErr) {
+        console.warn('Skipped private account creation:', privErr);
+      }
     }
 
     return {
@@ -167,8 +321,20 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       createdAt: new Date().toISOString(),
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, userPath);
+    console.warn('User profile sync fell back to auth profile:', error);
+    return fallbackProfile;
   }
+}
+
+export async function ensureUserProfile(user: User): Promise<UserProfile> {
+  const existingPromise = inFlightUserProfiles.get(user.uid);
+  if (existingPromise) return existingPromise;
+
+  const task = ensureUserProfileInternal(user).finally(() => {
+    inFlightUserProfiles.delete(user.uid);
+  });
+  inFlightUserProfiles.set(user.uid, task);
+  return task;
 }
 
 export async function updateUserDisplayName(uid: string, displayName: string): Promise<void> {
@@ -188,12 +354,13 @@ export function subscribeReports(
   onError?: (err: Error) => void,
 ): Unsubscribe {
   const path = 'reports';
+  // Avoid composite index requirement on (status IN [...] + orderBy observedAt)
+  // by bounding with limit(250) and sorting client-side by observedAt descending.
   const q = isAdmin
     ? query(collection(db, path), orderBy('observedAt', 'desc'), limit(250))
     : query(
         collection(db, path),
         where('status', 'in', ['published', 'verified']),
-        orderBy('observedAt', 'desc'),
         limit(250),
       );
 
@@ -233,9 +400,15 @@ export function subscribeReports(
           hasFence: typeof data.hasFence === 'boolean' ? data.hasFence : undefined,
           footTraffic: data.footTraffic,
           cleanupState: data.cleanupState,
+          contextTags: Array.isArray(data.contextTags)
+            ? sanitizeContextTags(data.contextTags as SurveyContextTagId[])
+            : undefined,
+          surveyPlanId: typeof data.surveyPlanId === 'string' ? data.surveyPlanId : undefined,
+          segmentId: typeof data.segmentId === 'string' ? data.segmentId : undefined,
           source: 'cloud',
         };
       });
+      items.sort((a, b) => b.observedAt.localeCompare(a.observedAt));
       onData(items);
     },
     (err) => {
@@ -286,6 +459,12 @@ export async function createCloudReport(
     if (typeof report.hasFence === 'boolean') payload.hasFence = report.hasFence;
     if (report.footTraffic) payload.footTraffic = report.footTraffic;
     if (report.cleanupState) payload.cleanupState = report.cleanupState;
+    const cleanContextTags = sanitizeContextTags(report.contextTags);
+    if (cleanContextTags) payload.contextTags = cleanContextTags;
+    const cleanPlanId = sanitizeSafeId(report.surveyPlanId, 64);
+    if (cleanPlanId) payload.surveyPlanId = cleanPlanId;
+    const cleanSegmentId = sanitizeSafeId(report.segmentId, 64);
+    if (cleanSegmentId) payload.segmentId = cleanSegmentId;
 
     await setDoc(doc(db, 'reports', report.id), payload);
   } catch (error) {
@@ -329,6 +508,18 @@ export async function updateCloudReport(
     copyIfDefined('hasFence');
     copyIfDefined('footTraffic');
     copyIfDefined('cleanupState');
+    if (updates.contextTags !== undefined) {
+      const cleanTags = sanitizeContextTags(updates.contextTags);
+      if (cleanTags) allowed.contextTags = cleanTags;
+    }
+    if (updates.surveyPlanId !== undefined) {
+      const cleanPlanId = sanitizeSafeId(updates.surveyPlanId, 64);
+      if (cleanPlanId) allowed.surveyPlanId = cleanPlanId;
+    }
+    if (updates.segmentId !== undefined) {
+      const cleanSegmentId = sanitizeSafeId(updates.segmentId, 64);
+      if (cleanSegmentId) allowed.segmentId = cleanSegmentId;
+    }
 
     await updateDoc(doc(db, 'reports', reportId), allowed);
   } catch (error) {
@@ -388,16 +579,12 @@ export async function createCloudSurveyArea(area: Omit<SurveyArea, 'createdAt'>)
 export async function fetchSurveySessions(uid: string, isAdmin: boolean): Promise<SurveySession[]> {
   const path = 'surveySessions';
   try {
+    // Avoid composite index on (userId == uid + orderBy startedAt); sort client-side.
     const q = isAdmin
       ? query(collection(db, path), orderBy('startedAt', 'desc'), limit(100))
-      : query(
-          collection(db, path),
-          where('userId', '==', uid),
-          orderBy('startedAt', 'desc'),
-          limit(100),
-        );
+      : query(collection(db, path), where('userId', '==', uid), limit(100));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
+    const items: SurveySession[] = snap.docs.map((d) => {
       const data = d.data();
       return {
         id: d.id,
@@ -412,6 +599,8 @@ export async function fetchSurveySessions(uid: string, isAdmin: boolean): Promis
         createdAt: toIsoString(data.createdAt),
       };
     });
+    items.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return items;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -495,5 +684,137 @@ export async function saveCloudTeamSurvey(params: {
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+function sanitizeInquirySummaryForCloud(summary: InquirySummaryDraft): InquirySummaryDraft {
+  return stripUndefinedDeep({
+    ...summary,
+    keyFinding: String(summary.keyFinding ?? '').slice(0, 1000),
+    reflectionNote: String(summary.reflectionNote ?? '').slice(0, 4000),
+    proposals: (summary.proposals ?? []).slice(0, 20),
+    categoryBreakdown: summary.categoryBreakdown ?? [],
+    spotGroupBreakdown: summary.spotGroupBreakdown ?? [],
+    contextTagBreakdown: summary.contextTagBreakdown ?? [],
+    cleanReasonBreakdown: summary.cleanReasonBreakdown ?? [],
+  });
+}
+
+export function subscribeSurveyRecords(
+  uid: string,
+  isAdmin: boolean,
+  onData: (records: SavedSurveyRecord[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = 'surveyRecords';
+  const q = isAdmin
+    ? query(collection(db, path), limit(80))
+    : query(collection(db, path), where('userId', '==', uid), limit(60));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const records: SavedSurveyRecord[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          if (!data.planSnapshot || !data.biasSnapshot || !data.inquirySummary) {
+            return null;
+          }
+          return {
+            id: d.id,
+            areaGroupId: String(data.areaGroupId),
+            roundNumber: Math.max(1, Math.round(Number(data.roundNumber) || 1)),
+            title: String(data.title ?? 'フィールド調査'),
+            conductedAt: toIsoString(data.conductedAt),
+            durationMinutes: Math.max(1, Math.round(Number(data.durationMinutes) || 1)),
+            walkedMeters: Math.max(0, Math.round(Number(data.walkedMeters) || 0)),
+            participantNames: Array.isArray(data.participantNames)
+              ? data.participantNames.map((n: unknown) => String(n))
+              : ['調査員'],
+            isTeamSurvey: Boolean(data.isTeamSurvey),
+            roomCode: typeof data.roomCode === 'string' ? data.roomCode : undefined,
+            planSnapshot: data.planSnapshot,
+            biasSnapshot: data.biasSnapshot,
+            matchedReports: Array.isArray(data.matchedReports) ? data.matchedReports : [],
+            inquirySummary: data.inquirySummary,
+            updatedAt: toIsoString(data.updatedAt),
+          } as SavedSurveyRecord;
+        })
+        .filter((item): item is SavedSurveyRecord => item !== null);
+      records.sort((a, b) => b.conductedAt.localeCompare(a.conductedAt));
+      onData(records);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+  );
+}
+
+export async function createCloudSurveyRecord(
+  uid: string,
+  record: SavedSurveyRecord,
+): Promise<void> {
+  const safeId = sanitizeSafeId(record.id, 128) ?? `surv-${Date.now()}`;
+  const path = `surveyRecords/${safeId}`;
+  try {
+    const cleanParticipants = (record.participantNames ?? [])
+      .map((n) => String(n).trim().slice(0, 60))
+      .filter((n) => n.length > 0)
+      .slice(0, 20);
+    const payload: Record<string, unknown> = {
+      userId: uid,
+      areaGroupId: sanitizeSafeId(record.areaGroupId, 64) ?? `area-grp-${Date.now().toString(36)}`,
+      roundNumber: Math.max(1, Math.min(1000, Math.round(record.roundNumber || 1))),
+      title: (record.title.trim() || 'フィールド調査').slice(0, 120),
+      conductedAt: record.conductedAt.slice(0, 40),
+      durationMinutes: Math.max(1, Math.min(1440, Math.round(record.durationMinutes || 1))),
+      walkedMeters: Math.max(0, Math.min(200000, Math.round(record.walkedMeters || 0))),
+      participantNames: cleanParticipants.length > 0 ? cleanParticipants : ['調査員'],
+      isTeamSurvey: Boolean(record.isTeamSurvey),
+      planSnapshot: stripUndefinedDeep({
+        ...record.planSnapshot,
+        segments: (record.planSnapshot.segments ?? []).slice(0, 90),
+      }),
+      biasSnapshot: stripUndefinedDeep(record.biasSnapshot),
+      matchedReports: stripUndefinedDeep((record.matchedReports ?? []).slice(0, 300)),
+      inquirySummary: sanitizeInquirySummaryForCloud(record.inquirySummary),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (record.roomCode && /^[A-Z0-9]{6}$/.test(record.roomCode)) {
+      payload.roomCode = record.roomCode;
+    }
+    await setDoc(doc(db, 'surveyRecords', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudSurveyRecord(
+  recordId: string,
+  updates: { title: string; inquirySummary: InquirySummaryDraft },
+): Promise<void> {
+  const path = `surveyRecords/${recordId}`;
+  try {
+    await updateDoc(doc(db, 'surveyRecords', recordId), {
+      title: (updates.title.trim() || 'フィールド調査').slice(0, 120),
+      inquirySummary: sanitizeInquirySummaryForCloud(updates.inquirySummary),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudSurveyRecord(recordId: string): Promise<void> {
+  const path = `surveyRecords/${recordId}`;
+  try {
+    await deleteDoc(doc(db, 'surveyRecords', recordId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

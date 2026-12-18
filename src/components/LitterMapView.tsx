@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  Ban,
+  CheckCircle2,
   Crosshair,
   Download,
   FileJson,
   FileSpreadsheet,
+  FileText,
   Flame,
+  History,
   ImageDown,
   Layers,
   List,
@@ -16,6 +20,7 @@ import {
   Route,
   Search,
   SlidersHorizontal,
+  Undo2,
   Users,
   X,
 } from 'lucide-react';
@@ -30,6 +35,7 @@ import {
   QUANTITY_LIST,
   QUANTITY_META,
   SPOT_GROUP_LIST,
+  type CleanReasonTagId,
   type EnvironmentType,
   type LitterCategory,
   type LitterReport,
@@ -37,6 +43,7 @@ import {
   type QuantityLevel,
   type ReportFilters,
   type SurveyArea,
+  type SurveyMethod,
 } from '../types/litter';
 import {
   buildAnonymizedCsv,
@@ -66,19 +73,38 @@ import {
 } from '../utils/mapExportCanvas';
 import { buildLeafletMarkerHtml, CategoryIcon, MicroSpotIcon } from './CategoryIcon';
 import {
+  SKIP_REASON_LABELS,
+  appendGpsTrailPoint,
   computeDistributionBias,
+  createInitialGpsTrailState,
+  findClosestSegmentForPoint,
   getBoundaryCenterAndBounds,
-  markSegmentsVisitedNearPoint,
+  haversineMeters,
+  reorderRemainingSegmentsFromPoint,
+  type GpsTrailTrackerState,
   type LatLngPoint,
   type RoadSegment,
+  type SegmentSkipReason,
   type SurveyBoundary,
   type SurveyCoveragePlan,
 } from '../utils/surveyCoveragePlanner';
+import {
+  buildSavedSurveyRecord,
+  compareSurveyRecords,
+  type SavedSurveyRecord,
+} from '../utils/surveyInquiryReport';
 import {
   SurveyRouteNavigator,
   type BoundaryDraftMode,
   type NavigatorDisplayMode,
 } from './SurveyRouteNavigator';
+import {
+  SurveyQuickLogSheet,
+  type QuickSurveyLogPayload,
+} from './SurveyQuickLogSheet';
+import { TeamQrInviteModal } from './TeamQrInviteModal';
+import { SurveyHistoryPanel } from './SurveyHistoryPanel';
+import { SurveyInquiryReportModal } from './SurveyInquiryReportModal';
 import {
   computeTeamMemberStats,
   selectNextSegmentForMember,
@@ -89,6 +115,10 @@ import {
 type MapLayerMode = 'markers' | 'heatmap' | 'both';
 
 const SURVEY_PLAN_STORAGE_KEY = 'machitrace_survey_coverage_v1';
+const SURVEY_TRAIL_STORAGE_KEY = 'gomilog_active_gps_trail_v1';
+const SKIP_REASON_ENTRIES = Object.entries(SKIP_REASON_LABELS) as Array<
+  [SegmentSkipReason, string]
+>;
 
 function loadSavedSurveyPlan(): SurveyCoveragePlan | null {
   try {
@@ -104,6 +134,20 @@ function loadSavedSurveyPlan(): SurveyCoveragePlan | null {
   }
 }
 
+function loadSavedGpsTrail(): GpsTrailTrackerState {
+  try {
+    const raw = window.localStorage.getItem(SURVEY_TRAIL_STORAGE_KEY);
+    if (!raw) return createInitialGpsTrailState();
+    const parsed = JSON.parse(raw) as GpsTrailTrackerState;
+    if (parsed && Array.isArray(parsed.points) && typeof parsed.walkedMeters === 'number') {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return createInitialGpsTrailState();
+}
+
 interface LitterMapViewProps {
   reports: LitterReport[];
   areas: SurveyArea[];
@@ -113,6 +157,24 @@ interface LitterMapViewProps {
   onClearFocusTarget: () => void;
   onSelectReport: (report: LitterReport) => void;
   onNavigateRegisterAt: (lat: number, lng: number) => void;
+  onQuickSaveReport: (
+    payload: QuickSurveyLogPayload,
+    surveyPlanId?: string,
+  ) => Promise<LitterReport | undefined>;
+  onUndoQuickReport: (reportId: string) => Promise<void> | void;
+  onRecordWalkSession?: (input: {
+    areaId: string;
+    durationMinutes: number;
+    surveyMethod: SurveyMethod;
+    notes: string;
+  }) => Promise<void>;
+  savedSurveys: SavedSurveyRecord[];
+  onSaveSurveyRecord: (record: SavedSurveyRecord) => Promise<void> | void;
+  onUpdateSurveyRecord: (updated: SavedSurveyRecord) => Promise<void> | void;
+  onDeleteSurveyRecord: (recordId: string) => Promise<void> | void;
+  isSignedIn: boolean;
+  onSignIn: () => Promise<void>;
+  currentUserDisplayName: string;
   // Multi-user team survey coordination
   teamRoom: TeamSurveyRoom | null;
   teamMemberId: string;
@@ -137,6 +199,16 @@ export function LitterMapView({
   onClearFocusTarget,
   onSelectReport,
   onNavigateRegisterAt,
+  onQuickSaveReport,
+  onUndoQuickReport,
+  onRecordWalkSession,
+  savedSurveys,
+  onSaveSurveyRecord,
+  onUpdateSurveyRecord,
+  onDeleteSurveyRecord,
+  isSignedIn,
+  onSignIn,
+  currentUserDisplayName,
   teamRoom,
   teamMemberId,
   preferredTeamName,
@@ -158,12 +230,15 @@ export function LitterMapView({
   const [latestOnlyPerSpot, setLatestOnlyPerSpot] = useState(false);
   const [hoverDensityPerHa, setHoverDensityPerHa] = useState<number | null>(null);
   const [showAreas, setShowAreas] = useState(false);
-  const [sidebarTab, setSidebarTab] = useState<'list' | 'filter' | 'navigator'>('navigator');
+  const [sidebarTab, setSidebarTab] = useState<'navigator' | 'history' | 'filter' | 'list'>(
+    'navigator',
+  );
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileSheetView, setMobileSheetView] = useState<'navigator' | 'history'>('navigator');
   const [mobileNavSetupTab, setMobileNavSetupTab] = useState<'create' | 'join'>('create');
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [draftPin, setDraftPin] = useState<{ lat: number; lng: number } | null>(null);
@@ -187,17 +262,41 @@ export function LitterMapView({
   const [gpsTracking, setGpsTracking] = useState(false);
   const [gpsNavError, setGpsNavError] = useState<string | null>(null);
   const [gpsPosition, setGpsPosition] = useState<LatLngPoint | null>(null);
+  const [gpsTrail, setGpsTrail] = useState<GpsTrailTrackerState>(() => loadSavedGpsTrail());
+  const [surveyStartedAtMs, setSurveyStartedAtMs] = useState<number | null>(() =>
+    loadSavedSurveyPlan() ? Date.now() : null,
+  );
+  const [elapsedMinutes, setElapsedMinutes] = useState<number>(0);
+
+  // In-map quick-log sheet, undo bar, QR invite modal, inquiry report modal, and mobile skip picker
+  const [quickLogState, setQuickLogState] = useState<{
+    open: boolean;
+    location: LatLngPoint;
+    segment: RoadSegment | null;
+  } | null>(null);
+  const [lastQuickSaved, setLastQuickSaved] = useState<{
+    reportId: string;
+    label: string;
+  } | null>(null);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [activeReportModalRecord, setActiveReportModalRecord] = useState<SavedSurveyRecord | null>(
+    null,
+  );
+  const [resurveyingId, setResurveyingId] = useState<string | null>(null);
+  const [mobileSkipPickerOpen, setMobileSkipPickerOpen] = useState(false);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerLayerRef = useRef<L.LayerGroup | null>(null);
   const heatLayerRef = useRef<LeafletCanvasHeatmapLayer | null>(null);
   const areaLayerRef = useRef<L.LayerGroup | null>(null);
+  const gpsTrailLayerRef = useRef<L.LayerGroup | null>(null);
   const coverageLayerRef = useRef<L.LayerGroup | null>(null);
   const gpsMarkerRef = useRef<L.CircleMarker | null>(null);
   const draftMarkerRef = useRef<L.Marker | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const gpsWatchIdRef = useRef<number | null>(null);
+  const gpsTrailRef = useRef<GpsTrailTrackerState>(gpsTrail);
   const boundaryClickStateRef = useRef<{
     isPicking: boolean;
     mode: BoundaryDraftMode;
@@ -207,7 +306,46 @@ export function LitterMapView({
   const isHeatmapVisible = mapLayerMode === 'heatmap' || mapLayerMode === 'both';
   const areMarkersVisible = mapLayerMode === 'markers' || mapLayerMode === 'both';
   const isNavigatorDrawing = (sidebarTab === 'navigator' || mobileNavOpen) && !effectivePlan;
+  const isAnyOverlayOpen = Boolean(
+    quickLogState?.open || qrModalOpen || activeReportModalRecord || mobileNavOpen || mobileFilterOpen,
+  );
   const fittedRoomCodeRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    gpsTrailRef.current = gpsTrail;
+    try {
+      if (gpsTrail.points.length > 0) {
+        window.localStorage.setItem(SURVEY_TRAIL_STORAGE_KEY, JSON.stringify(gpsTrail));
+      } else {
+        window.localStorage.removeItem(SURVEY_TRAIL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [gpsTrail]);
+
+  useEffect(() => {
+    if (!effectivePlan) {
+      setElapsedMinutes(0);
+      return;
+    }
+    const startMs = surveyStartedAtMs ?? Date.now();
+    if (surveyStartedAtMs === null) {
+      setSurveyStartedAtMs(startMs);
+    }
+    const updateElapsed = () => {
+      setElapsedMinutes(Math.max(0, Math.floor((Date.now() - startMs) / 60_000)));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 30_000);
+    return () => window.clearInterval(timer);
+  }, [effectivePlan?.id, surveyStartedAtMs]);
+
+  useEffect(() => {
+    if (!lastQuickSaved) return;
+    const t = window.setTimeout(() => setLastQuickSaved(null), 6500);
+    return () => window.clearTimeout(t);
+  }, [lastQuickSaved]);
 
   useEffect(() => {
     boundaryClickStateRef.current = {
@@ -360,6 +498,7 @@ export function LitterMapView({
     }).addTo(map);
 
     areaLayerRef.current = L.layerGroup().addTo(map);
+    gpsTrailLayerRef.current = L.layerGroup().addTo(map);
     coverageLayerRef.current = L.layerGroup().addTo(map);
     heatLayerRef.current = new LeafletCanvasHeatmapLayer([], {
       bandwidthMeters: DEFAULT_HEATMAP_BANDWIDTH,
@@ -408,6 +547,7 @@ export function LitterMapView({
       markerLayerRef.current = null;
       heatLayerRef.current = null;
       areaLayerRef.current = null;
+      gpsTrailLayerRef.current = null;
       coverageLayerRef.current = null;
       gpsMarkerRef.current = null;
       draftMarkerRef.current = null;
@@ -571,7 +711,12 @@ export function LitterMapView({
       let opacity = 0.76;
       let dashArray: string | undefined = '6 6';
 
-      if (navDisplayMode === 'bias' && stat) {
+      if (seg.skipped) {
+        color = '#94A3B8';
+        weight = 3.5;
+        opacity = 0.55;
+        dashArray = '3 7';
+      } else if (navDisplayMode === 'bias' && stat) {
         if (stat.status === 'hotspot') {
           color = '#DC2626';
           weight = 6;
@@ -612,7 +757,7 @@ export function LitterMapView({
         }
       }
 
-      if (isNext) {
+      if (isNext && !seg.skipped) {
         L.polyline(latLngs, {
           color: '#FFFFFF',
           weight: 10,
@@ -621,8 +766,9 @@ export function LitterMapView({
         }).addTo(layer);
       }
 
-      const statusText =
-        navDisplayMode === 'bias' && stat
+      const statusText = seg.skipped
+        ? `通行不可（${SKIP_REASON_LABELS[seg.skipReason ?? 'other']}・クリックで調査対象へ戻す）`
+        : navDisplayMode === 'bias' && stat
           ? stat.status === 'unvisited'
             ? '未調査'
             : stat.reportCount === 0
@@ -654,6 +800,29 @@ export function LitterMapView({
 
       line.on('click', (ev) => {
         L.DomEvent.stopPropagation(ev);
+        if (seg.skipped) {
+          if (teamRoom) {
+            void onTeamSegmentAction({
+              type: 'unskip',
+              segmentId: seg.id,
+              memberId: teamMemberId,
+            });
+          } else {
+            setSurveyPlan((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    segments: prev.segments.map((s) =>
+                      s.id === seg.id
+                        ? { ...s, skipped: false, skipReason: undefined, skippedAt: undefined }
+                        : s,
+                    ),
+                  }
+                : prev,
+            );
+          }
+          return;
+        }
         if (teamRoom) {
           void onTeamSegmentAction({
             type: 'toggle_visited',
@@ -679,7 +848,7 @@ export function LitterMapView({
         });
       });
 
-      if (isNext && seg.points.length > 0) {
+      if (isNext && !seg.skipped && seg.points.length > 0) {
         const startPt = seg.points[0];
         const badge = L.divIcon({
           className: 'litter-marker-icon',
@@ -727,6 +896,26 @@ export function LitterMapView({
     polygonPoints,
   ]);
 
+  // Render walked GPS breadcrumb trail polyline
+  useEffect(() => {
+    const layer = gpsTrailLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (gpsTrail.points.length >= 2) {
+      L.polyline(
+        gpsTrail.points.map((p) => [p.lat, p.lng] as [number, number]),
+        {
+          color: '#2563EB',
+          weight: 4,
+          opacity: 0.72,
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false,
+        },
+      ).addTo(layer);
+    }
+  }, [gpsTrail.points]);
+
   // Render live GPS tracking dot during active survey
   useEffect(() => {
     const map = mapRef.current;
@@ -748,7 +937,7 @@ export function LitterMapView({
     }
   }, [gpsTracking, gpsPosition]);
 
-  // Watch live GPS when tracking is enabled
+  // Watch live GPS when tracking is enabled (breadcrumb trail + checkpoint-based auto-visit)
   const effectivePlanRef = useRef(effectivePlan);
   const teamRoomRef = useRef(teamRoom);
   useEffect(() => {
@@ -779,28 +968,33 @@ export function LitterMapView({
         setGpsPosition(pt);
         const activeTeam = teamRoomRef.current;
         const currentPlan = effectivePlanRef.current;
-        if (activeTeam && currentPlan) {
+        if (!currentPlan) return;
+
+        const trailRes = appendGpsTrailPoint(gpsTrailRef.current, currentPlan, {
+          lat: pt.lat,
+          lng: pt.lng,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : 12,
+          timestamp: pos.timestamp || Date.now(),
+        });
+        if (trailRes.acceptedPoint) {
+          setGpsTrail(trailRes.tracker);
+        }
+
+        if (activeTeam) {
           onTeamLocationUpdate(pt);
-          const res = markSegmentsVisitedNearPoint(currentPlan, pt, 24);
-          if (res.newlyVisitedCount > 0) {
-            const newlyVisitedIds = res.plan.segments
-              .filter((s, idx) => s.visited && !currentPlan.segments[idx]?.visited)
-              .map((s) => s.id);
-            if (newlyVisitedIds.length > 0) {
-              void onTeamSegmentAction({
-                type: 'mark_near_point',
-                segmentIds: newlyVisitedIds,
-                memberId: teamMemberId,
-              });
-            }
+          if (trailRes.newlyVisitedIds.length > 0) {
+            void onTeamSegmentAction({
+              type: 'mark_near_point',
+              segmentIds: trailRes.newlyVisitedIds,
+              memberId: teamMemberId,
+            });
           }
           return;
         }
-        setSurveyPlan((prev) => {
-          if (!prev) return prev;
-          const res = markSegmentsVisitedNearPoint(prev, pt, 24);
-          return res.newlyVisitedCount > 0 ? res.plan : prev;
-        });
+
+        if (trailRes.newlyVisitedIds.length > 0) {
+          setSurveyPlan(trailRes.plan);
+        }
       },
       () => {
         setGpsNavError('GPSを取得できませんでした。地図やリストから手動で踏破を記録できます。');
@@ -815,7 +1009,11 @@ export function LitterMapView({
     };
   }, [gpsTracking, Boolean(effectivePlan), teamMemberId, onTeamLocationUpdate, onTeamSegmentAction]);
 
-  const handleGenerateSurveyPlan = async (boundary: SurveyBoundary, name?: string) => {
+  const handleGenerateSurveyPlan = async (
+    boundary: SurveyBoundary,
+    name?: string,
+    extra?: { areaGroupId?: string; roundNumber?: number },
+  ) => {
     setGeneratingPlan(true);
     setPlanError(null);
     try {
@@ -826,6 +1024,8 @@ export function LitterMapView({
           boundary,
           name,
           startPoint: gpsPosition ?? undefined,
+          areaGroupId: extra?.areaGroupId,
+          roundNumber: extra?.roundNumber,
         }),
       });
       const json = (await resp.json()) as {
@@ -836,6 +1036,9 @@ export function LitterMapView({
         throw new Error(json.error || '調査ルートの生成に失敗しました。');
       }
       setSurveyPlan(json.plan);
+      setGpsTrail(createInitialGpsTrailState());
+      setSurveyStartedAtMs(Date.now());
+      setElapsedMinutes(0);
       setNavDisplayMode('route');
       setDraftPin(null);
 
@@ -860,6 +1063,15 @@ export function LitterMapView({
     }
   };
 
+  const handleReorderFromCurrent = () => {
+    if (!surveyPlan || teamRoom) return;
+    const mapCenter = mapRef.current?.getCenter();
+    const anchor: LatLngPoint =
+      gpsPosition ??
+      (mapCenter ? { lat: mapCenter.lat, lng: mapCenter.lng } : radiusCenter);
+    setSurveyPlan((prev) => (prev ? reorderRemainingSegmentsFromPoint(prev, anchor) : prev));
+  };
+
   const handleToggleSegmentVisited = (segmentId: string) => {
     if (teamRoom) {
       void onTeamSegmentAction({
@@ -878,6 +1090,8 @@ export function LitterMapView({
             ? {
                 ...s,
                 visited: !s.visited,
+                skipped: false,
+                skipReason: undefined,
                 visitedAt: !s.visited ? new Date().toISOString() : undefined,
               }
             : s,
@@ -886,14 +1100,83 @@ export function LitterMapView({
     });
   };
 
-  const handleCompleteNextSegment = () => {
+  const handleSkipSegment = (segmentId: string, reason: SegmentSkipReason) => {
+    setMobileSkipPickerOpen(false);
+    if (teamRoom) {
+      void onTeamSegmentAction({
+        type: 'skip',
+        segmentId,
+        memberId: teamMemberId,
+        reason,
+      });
+      return;
+    }
+    setSurveyPlan((prev) => {
+      if (!prev) return prev;
+      const updated: SurveyCoveragePlan = {
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.id === segmentId
+            ? {
+                ...s,
+                visited: false,
+                visitedAt: undefined,
+                skipped: true,
+                skipReason: reason,
+                skippedAt: new Date().toISOString(),
+              }
+            : s,
+        ),
+      };
+      const upcoming = updated.segments.find((s) => !s.visited && !s.skipped);
+      if (upcoming && mapRef.current) {
+        mapRef.current.panTo([upcoming.midpoint.lat, upcoming.midpoint.lng], { animate: false });
+      }
+      return updated;
+    });
+  };
+
+  const handleUnskipSegment = (segmentId: string) => {
+    if (teamRoom) {
+      void onTeamSegmentAction({
+        type: 'unskip',
+        segmentId,
+        memberId: teamMemberId,
+      });
+      return;
+    }
+    setSurveyPlan((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.id === segmentId
+            ? {
+                ...s,
+                skipped: false,
+                skipReason: undefined,
+                skippedAt: undefined,
+              }
+            : s,
+        ),
+      };
+    });
+  };
+
+  const handleCompleteNextSegment = (cleanInfo?: {
+    cleanReasonTag?: CleanReasonTagId;
+    cleanNote?: string;
+  }) => {
     const nextSeg = memberNextSegment;
     if (!nextSeg) return;
+    setMobileSkipPickerOpen(false);
     if (teamRoom) {
       void onTeamSegmentAction({
         type: 'complete',
         segmentId: nextSeg.id,
         memberId: teamMemberId,
+        cleanReasonTag: cleanInfo?.cleanReasonTag,
+        cleanNote: cleanInfo?.cleanNote,
       });
       return;
     }
@@ -903,17 +1186,137 @@ export function LitterMapView({
         ...prev,
         segments: prev.segments.map((s) =>
           s.id === nextSeg.id
-            ? { ...s, visited: true, visitedAt: new Date().toISOString() }
+            ? {
+                ...s,
+                visited: true,
+                skipped: false,
+                skipReason: undefined,
+                visitedAt: new Date().toISOString(),
+                cleanReasonTag: cleanInfo?.cleanReasonTag ?? s.cleanReasonTag,
+                cleanNote: cleanInfo?.cleanNote ?? s.cleanNote,
+              }
             : s,
         ),
       };
-      const upcoming = updated.segments.find((s) => !s.visited);
+      const upcoming = updated.segments.find((s) => !s.visited && !s.skipped);
       if (upcoming && mapRef.current) {
         mapRef.current.panTo([upcoming.midpoint.lat, upcoming.midpoint.lng], { animate: false });
       }
       return updated;
     });
   };
+
+  const handleOpenQuickLog = (lat: number, lng: number, segment?: RoadSegment | null) => {
+    const pt: LatLngPoint = { lat, lng };
+    const resolvedSeg =
+      segment ?? (effectivePlan ? findClosestSegmentForPoint(effectivePlan, pt, 45) : null);
+    setDraftPin(null);
+    setMobileNavOpen(false);
+    setMobileSkipPickerOpen(false);
+    setQuickLogState({
+      open: true,
+      location: pt,
+      segment: resolvedSeg,
+    });
+  };
+
+  const handleSubmitQuickLog = async (payload: QuickSurveyLogPayload) => {
+    const saved = await onQuickSaveReport(payload, effectivePlan?.id);
+    setQuickLogState(null);
+    if (saved) {
+      setLastQuickSaved({
+        reportId: saved.id,
+        label: `${CATEGORY_META[saved.category].label}を記録しました`,
+      });
+    }
+  };
+
+  const handleFinishAndSummarize = async () => {
+    if (!effectivePlan) return;
+    const participantNames = teamRoom
+      ? teamRoom.members.map((m) => m.displayName)
+      : [currentUserDisplayName];
+    const duration = Math.max(1, elapsedMinutes || effectivePlan.estimatedWalkMinutes || 5);
+    const walkedMeters =
+      gpsTrail.walkedMeters > 0
+        ? gpsTrail.walkedMeters
+        : distributionBias?.visitedLengthMeters ?? effectivePlan.totalLengthMeters;
+
+    const record = buildSavedSurveyRecord({
+      plan: effectivePlan,
+      reports,
+      durationMinutes: duration,
+      walkedMeters,
+      participantNames,
+      isTeamSurvey: Boolean(teamRoom),
+      roomCode: teamRoom?.code,
+      roundNumber: effectivePlan.roundNumber,
+    });
+
+    await onSaveSurveyRecord(record);
+
+    if (onRecordWalkSession && elapsedMinutes >= 1) {
+      const center = getBoundaryCenterAndBounds(effectivePlan.boundary).center;
+      let nearestAreaId = areas[0]?.id ?? 'area-default';
+      let bestDist = Infinity;
+      for (const area of areas) {
+        const d = haversineMeters(center, { lat: area.centerLat, lng: area.centerLng });
+        if (d < bestDist) {
+          bestDist = d;
+          nearestAreaId = area.id;
+        }
+      }
+      void onRecordWalkSession({
+        areaId: nearestAreaId,
+        durationMinutes: duration,
+        surveyMethod: 'walking',
+        notes: `${record.title}（踏破${record.biasSnapshot.coveragePct}%・発見${record.biasSnapshot.totalMatchedReports}件）`,
+      }).catch(() => {});
+    }
+
+    setMobileNavOpen(false);
+    setActiveReportModalRecord(record);
+  };
+
+  const handleUpdateSavedSurvey = async (updated: SavedSurveyRecord) => {
+    await onUpdateSurveyRecord(updated);
+    setActiveReportModalRecord(updated);
+  };
+
+  const handleDeleteSavedSurvey = async (recordId: string) => {
+    await onDeleteSurveyRecord(recordId);
+    setActiveReportModalRecord((prev) => (prev && prev.id === recordId ? null : prev));
+  };
+
+  const handleResurveySameArea = async (record: SavedSurveyRecord) => {
+    if (resurveyingId) return;
+    setResurveyingId(record.id);
+    try {
+      const sameGroup = savedSurveys.filter((r) => r.areaGroupId === record.areaGroupId);
+      const maxRound = sameGroup.reduce((m, r) => Math.max(m, r.roundNumber), record.roundNumber);
+      const baseTitle = record.title.replace(/（第\d+回）$/, '').trim();
+      await handleGenerateSurveyPlan(record.planSnapshot.boundary, baseTitle, {
+        areaGroupId: record.areaGroupId,
+        roundNumber: maxRound + 1,
+      });
+      setSidebarTab('navigator');
+      setMobileSheetView('navigator');
+      setMobileNavOpen(false);
+    } finally {
+      setResurveyingId(null);
+    }
+  };
+
+  const activeReportComparison = useMemo(() => {
+    if (!activeReportModalRecord) return null;
+    const peers = savedSurveys
+      .filter((r) => r.areaGroupId === activeReportModalRecord.areaGroupId)
+      .sort((a, b) => a.conductedAt.localeCompare(b.conductedAt));
+    if (peers.length < 2) return null;
+    const earliest = peers[0];
+    if (earliest.id === activeReportModalRecord.id) return null;
+    return compareSurveyRecords(earliest, activeReportModalRecord);
+  }, [activeReportModalRecord, savedSurveys]);
 
   const handleClaimSegment = (segmentId: string) => {
     if (!teamRoom) return;
@@ -941,6 +1344,9 @@ export function LitterMapView({
   const handleResetSurveyPlan = () => {
     setGpsTracking(false);
     setSurveyPlan(null);
+    setGpsTrail(createInitialGpsTrailState());
+    setSurveyStartedAtMs(null);
+    setElapsedMinutes(0);
     setPlanError(null);
     setPolygonPoints([]);
     const c = mapRef.current?.getCenter();
@@ -955,6 +1361,7 @@ export function LitterMapView({
       setRadiusCenter({ lat: Number(c.lat.toFixed(6)), lng: Number(c.lng.toFixed(6)) });
     }
     setMobileNavSetupTab(setupTab);
+    setMobileSheetView('navigator');
     setSidebarTab('navigator');
     if (window.innerWidth < 1024) {
       setMobileNavOpen(true);
@@ -1414,7 +1821,7 @@ export function LitterMapView({
                 </h1>
                 <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                   {effectivePlan && distributionBias
-                    ? `踏破 ${distributionBias.coveragePct}%（${distributionBias.visitedSegments}/${distributionBias.totalSegments}区間） · 記録 ${filteredReports.length}件`
+                    ? `踏破 ${distributionBias.coveragePct}%（${distributionBias.visitedSegments}/${distributionBias.activeSegments}区間） · 記録 ${filteredReports.length}件`
                     : `表示中の記録 ${filteredReports.length}件 / 全${reports.length}件`}
                 </p>
               </div>
@@ -1429,7 +1836,7 @@ export function LitterMapView({
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
+            <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
               <button
                 type="button"
                 data-testid="desktop-tab-navigator"
@@ -1445,7 +1852,7 @@ export function LitterMapView({
                   }
                   setSidebarTab('navigator');
                 }}
-                className={`inline-flex items-center justify-center gap-1 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center gap-1 py-2 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
                   sidebarTab === 'navigator'
                     ? 'bg-white text-teal-800 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1456,20 +1863,33 @@ export function LitterMapView({
               </button>
               <button
                 type="button"
+                data-testid="desktop-tab-history"
+                onClick={() => setSidebarTab('history')}
+                className={`inline-flex items-center justify-center gap-1 py-2 text-[11px] font-semibold rounded-lg transition-colors tabular-nums whitespace-nowrap ${
+                  sidebarTab === 'history'
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <History className="w-3.5 h-3.5 shrink-0" />
+                履歴{savedSurveys.length > 0 ? `(${savedSurveys.length})` : ''}
+              </button>
+              <button
+                type="button"
                 onClick={() => setSidebarTab('filter')}
-                className={`inline-flex items-center justify-center gap-1 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center justify-center gap-1 py-2 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
                   sidebarTab === 'filter'
                     ? 'bg-white text-slate-900 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <ListFilter className="w-3.5 h-3.5 shrink-0" />
-                絞り込み{activeFilterCount > 0 ? `(${activeFilterCount})` : ''}
+                絞込{activeFilterCount > 0 ? `(${activeFilterCount})` : ''}
               </button>
               <button
                 type="button"
                 onClick={() => setSidebarTab('list')}
-                className={`inline-flex items-center justify-center gap-1 py-2 text-xs font-semibold rounded-lg transition-colors tabular-nums whitespace-nowrap ${
+                className={`inline-flex items-center justify-center gap-1 py-2 text-[11px] font-semibold rounded-lg transition-colors tabular-nums whitespace-nowrap ${
                   sidebarTab === 'list'
                     ? 'bg-white text-slate-900 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1515,12 +1935,18 @@ export function LitterMapView({
                   gpsTracking={gpsTracking}
                   gpsError={gpsNavError}
                   gpsPosition={gpsPosition}
+                  walkedMeters={gpsTrail.walkedMeters}
+                  elapsedMinutes={elapsedMinutes}
                   onToggleGpsTracking={() => setGpsTracking((v) => !v)}
+                  onReorderFromCurrent={handleReorderFromCurrent}
                   onToggleSegmentVisited={handleToggleSegmentVisited}
                   onCompleteNextSegment={handleCompleteNextSegment}
+                  onSkipSegment={handleSkipSegment}
+                  onUnskipSegment={handleUnskipSegment}
                   onFocusSegment={handleFocusSegment}
                   onFocusPoint={handleFocusPoint}
-                  onRegisterAt={onNavigateRegisterAt}
+                  onQuickLogAt={handleOpenQuickLog}
+                  onFinishAndSummarize={() => void handleFinishAndSummarize()}
                   onResetPlan={handleResetSurveyPlan}
                   teamRoom={teamRoom}
                   teamMemberId={teamMemberId}
@@ -1542,6 +1968,19 @@ export function LitterMapView({
                     await onTeamSegmentAction({ type: 'set_free_claim' });
                   }}
                   onClaimSegment={handleClaimSegment}
+                  onOpenTeamQr={() => setQrModalOpen(true)}
+                />
+              </div>
+            ) : sidebarTab === 'history' ? (
+              <div className="p-4">
+                <SurveyHistoryPanel
+                  records={savedSurveys}
+                  onOpenReport={(rec) => setActiveReportModalRecord(rec)}
+                  onResurveySameArea={handleResurveySameArea}
+                  onDeleteRecord={(id) => void handleDeleteSavedSurvey(id)}
+                  resurveyingId={resurveyingId}
+                  isSignedIn={isSignedIn}
+                  onSignIn={onSignIn}
                 />
               </div>
             ) : sidebarTab === 'filter' ? (
@@ -1987,8 +2426,42 @@ export function LitterMapView({
               className="flex-1 w-full min-h-0"
             />
 
+            {/* Instant Undo Bar after in-map quick logging */}
+            {lastQuickSaved && !isAnyOverlayOpen && (
+              <div
+                role="status"
+                data-testid="quick-log-undo-banner"
+                className="absolute top-3 left-3 right-3 sm:left-auto sm:right-3 sm:max-w-sm z-[410] bg-slate-900 text-white rounded-xl px-3.5 py-2.5 shadow-lg flex items-center justify-between gap-2.5 text-xs"
+              >
+                <span className="font-medium truncate">{lastQuickSaved.label}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="quick-log-undo-btn"
+                    onClick={() => {
+                      const id = lastQuickSaved.reportId;
+                      setLastQuickSaved(null);
+                      void onUndoQuickReport(id);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-amber-300 hover:text-amber-200 whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLastQuickSaved(null)}
+                    aria-label="閉じる"
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Mobile Thumb-Zone Quick-Start Survey Dock when no route is active yet */}
-            {!isDesktop && !effectivePlan && !draftPin && !mobileNavOpen && !mobileFilterOpen && (
+            {!isDesktop && !effectivePlan && !draftPin && !isAnyOverlayOpen && (
               <div
                 data-testid="mobile-survey-quick-start"
                 className="lg:hidden absolute bottom-3 left-3 right-3 z-[400] bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-3 shadow-lg flex items-center justify-between gap-2.5"
@@ -2006,7 +2479,7 @@ export function LitterMapView({
                     type="button"
                     data-testid="mobile-quick-create-survey-btn"
                     onClick={() => handleOpenNavigator('create')}
-                    className="inline-flex items-center gap-1 px-3 py-2 min-h-[40px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-3 py-2 min-h-[44px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
                   >
                     <Route className="w-3.5 h-3.5 shrink-0" />
                     範囲指定
@@ -2015,7 +2488,7 @@ export function LitterMapView({
                     type="button"
                     data-testid="mobile-quick-join-team-btn"
                     onClick={() => handleOpenNavigator('join')}
-                    className="inline-flex items-center gap-1 px-2.5 py-2 min-h-[40px] text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-xl whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 min-h-[44px] text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-xl whitespace-nowrap"
                   >
                     <Users className="w-3.5 h-3.5 shrink-0" />
                     参加
@@ -2024,62 +2497,125 @@ export function LitterMapView({
               </div>
             )}
 
-            {/* Compact On-Map Road Guidance Banner while walking a survey route */}
-            {effectivePlan && distributionBias && !draftPin && !mobileNavOpen && !mobileFilterOpen && (
+            {/* Compact On-Map Road Guidance Thumb-Zone Dock while walking a survey route */}
+            {effectivePlan && distributionBias && !draftPin && !isAnyOverlayOpen && (
               <div
                 data-testid="map-route-guidance-banner"
-                className="absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-xl z-[400] bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl px-3 py-2 shadow-lg flex items-center justify-between gap-2"
+                className="absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-xl z-[400] bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl p-3 shadow-lg space-y-2"
               >
-                <div className="min-w-0 flex items-center gap-2">
-                  <Navigation className="w-4 h-4 text-teal-700 shrink-0" />
-                  <div className="min-w-0">
-                    {memberNextSegment ? (
-                      <>
-                        <div className="text-xs font-bold text-slate-900 truncate">
-                          {teamRoom ? '担当次：' : '次：'}#{memberNextSegment.orderIndex}{' '}
-                          {memberNextSegment.name}
-                        </div>
-                        <div className="text-[11px] text-slate-600 tabular-nums truncate">
-                          {memberNextSegment.bearingLabel}方向へ約
-                          {memberNextSegment.lengthMeters}m · 踏破
-                          {distributionBias.coveragePct}%
-                          {teamRoom ? ` · ${teamRoom.members.length}名で同期中` : ''}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="text-xs font-bold text-emerald-800 truncate">
-                          全{distributionBias.totalSegments}区間を踏破完了（100%）
-                        </div>
-                        <div className="text-[11px] text-slate-600 truncate">
-                          分布の偏りモードで集中区間とクリーンな道を確認できます
-                        </div>
-                      </>
-                    )}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <Navigation className="w-4 h-4 text-teal-700 shrink-0" />
+                    <div className="min-w-0">
+                      {memberNextSegment ? (
+                        <>
+                          <div className="text-xs font-bold text-slate-900 truncate">
+                            {teamRoom ? '担当次：' : '次：'}#{memberNextSegment.orderIndex}{' '}
+                            {memberNextSegment.name}
+                          </div>
+                          <div className="text-[11px] text-slate-600 tabular-nums truncate">
+                            {memberNextSegment.bearingLabel}方向へ約
+                            {memberNextSegment.lengthMeters}m · 踏破
+                            {distributionBias.coveragePct}%
+                            {teamRoom ? ` · ${teamRoom.members.length}名で同期中` : ''}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-xs font-bold text-emerald-800 truncate">
+                            対象{distributionBias.activeSegments}区間を踏破完了（100%）
+                          </div>
+                          <div className="text-[11px] text-slate-600 truncate">
+                            探究レポートを作成して保存・比較できます
+                          </div>
+                        </>
+                      )}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileSheetView('navigator');
+                      setSidebarTab('navigator');
+                      setMobileNavOpen(true);
+                    }}
+                    className="lg:hidden px-2.5 py-1.5 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    詳細
+                  </button>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {memberNextSegment ? (
-                    <>
+
+                {memberNextSegment ? (
+                  <>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={handleCompleteNextSegment}
-                        className="px-2.5 py-1.5 min-h-[38px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap"
-                      >
-                        完了
-                      </button>
-                      <button
-                        type="button"
+                        data-testid="dock-quick-log-btn"
                         onClick={() => {
                           const pt = gpsPosition ?? memberNextSegment.midpoint;
-                          onNavigateRegisterAt(pt.lat, pt.lng);
+                          handleOpenQuickLog(pt.lat, pt.lng, memberNextSegment);
                         }}
-                        className="px-2.5 py-1.5 min-h-[38px] text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg whitespace-nowrap"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[44px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
                       >
-                        登録
+                        <PlusCircle className="w-4 h-4 shrink-0" />
+                        ゴミを記録
                       </button>
-                    </>
-                  ) : (
+                      <button
+                        type="button"
+                        data-testid="dock-mark-clean-btn"
+                        onClick={() => handleCompleteNextSegment()}
+                        className="inline-flex items-center justify-center gap-1 px-3 py-2 min-h-[44px] text-xs font-bold text-emerald-900 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-xl whitespace-nowrap shrink-0"
+                      >
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                        ゴミ0完了
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="dock-skip-segment-btn"
+                        onClick={() => setMobileSkipPickerOpen((v) => !v)}
+                        aria-expanded={mobileSkipPickerOpen}
+                        className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 min-h-[44px] text-xs font-semibold rounded-xl border whitespace-nowrap shrink-0 ${
+                          mobileSkipPickerOpen
+                            ? 'bg-slate-900 border-slate-900 text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Ban className="w-3.5 h-3.5 shrink-0" />
+                        通行不可
+                      </button>
+                    </div>
+
+                    {mobileSkipPickerOpen && (
+                      <div className="p-2 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          通行不可の理由（分母から除外されます）
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                          {SKIP_REASON_ENTRIES.map(([reason, label]) => (
+                            <button
+                              key={reason}
+                              type="button"
+                              onClick={() => handleSkipSegment(memberNextSegment.id, reason)}
+                              className="px-2 py-2 min-h-[38px] text-[11px] font-semibold text-slate-800 bg-white border border-slate-200 hover:border-slate-400 rounded-lg"
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="dock-finish-report-btn"
+                      onClick={() => void handleFinishAndSummarize()}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[44px] text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl whitespace-nowrap"
+                    >
+                      <FileText className="w-4 h-4 shrink-0" />
+                      探究レポートを作成・保存
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2089,39 +2625,36 @@ export function LitterMapView({
                           setMobileNavOpen(true);
                         }
                       }}
-                      className="px-2.5 py-1.5 min-h-[38px] text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap"
+                      className="px-3 py-2 min-h-[44px] text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl whitespace-nowrap shrink-0"
                     >
                       偏りを見る
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSidebarTab('navigator');
-                      setMobileNavOpen(true);
-                    }}
-                    className="lg:hidden px-2.5 py-1.5 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
-                  >
-                    詳細
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
             )}
 
             {/* Floating prompt when user taps an empty spot on the map */}
-            {draftPin && (
-              <div className="absolute bottom-3 left-3 right-3 sm:right-auto z-[400] bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl px-3.5 py-2.5 shadow-lg flex flex-wrap items-center gap-3">
+            {draftPin && !isAnyOverlayOpen && (
+              <div className="absolute bottom-3 left-3 right-3 sm:right-auto z-[400] bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl px-3.5 py-2.5 shadow-lg flex flex-wrap items-center gap-2.5">
                 <div className="text-xs text-slate-700 tabular-nums">
-                  <span className="font-bold text-slate-900 block">選択した地点に新規登録</span>
+                  <span className="font-bold text-slate-900 block">選択した地点に新規記録</span>
                   {draftPin.lat.toFixed(5)}, {draftPin.lng.toFixed(5)}
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigateRegisterAt(draftPin.lat, draftPin.lng)}
+                  onClick={() => handleOpenQuickLog(draftPin.lat, draftPin.lng)}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap"
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
-                  ここを登録
+                  ここで即記録
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateRegisterAt(draftPin.lat, draftPin.lng)}
+                  className="px-2.5 py-2 min-h-[40px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+                >
+                  詳細画面へ
                 </button>
                 <button
                   type="button"
@@ -2195,7 +2728,7 @@ export function LitterMapView({
         </div>
       )}
 
-      {/* Mobile Survey Route Navigator Sheet */}
+      {/* Mobile Survey Route Navigator & History Sheet */}
       {!isDesktop && mobileNavOpen && (
         <div
           className="fixed inset-0 z-[1100] bg-slate-900/45 backdrop-blur-xs flex items-end lg:hidden"
@@ -2205,82 +2738,168 @@ export function LitterMapView({
           onClick={() => setMobileNavOpen(false)}
         >
           <div
-            className="w-full max-h-[84vh] bg-white rounded-t-3xl overflow-y-auto px-5 pb-6 pt-3"
+            className="w-full max-h-[84vh] bg-white rounded-t-3xl overflow-y-auto px-5 pb-6 pt-3 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mb-3" aria-hidden="true" />
-            <SurveyRouteNavigator
-              plan={effectivePlan}
-              bias={distributionBias}
-              displayMode={navDisplayMode}
-              onChangeDisplayMode={setNavDisplayMode}
-              draftMode={draftBoundaryMode}
-              onChangeDraftMode={(mode) => {
-                setDraftBoundaryMode(mode);
-                setPlanError(null);
-              }}
-              radiusCenter={radiusCenter}
-              radiusMeters={radiusMeters}
-              onChangeRadiusMeters={setRadiusMeters}
-              polygonPoints={polygonPoints}
-              onUndoPolygonPoint={() => setPolygonPoints((p) => p.slice(0, -1))}
-              onClearPolygonPoints={() => setPolygonPoints([])}
-              onUseCurrentMapCenter={() => {
-                const c = mapRef.current?.getCenter();
-                if (c) {
-                  setRadiusCenter({
-                    lat: Number(c.lat.toFixed(6)),
-                    lng: Number(c.lng.toFixed(6)),
-                  });
-                }
-              }}
-              onGeneratePlan={async (boundary, name) => {
-                await handleGenerateSurveyPlan(boundary, name);
-                setMobileNavOpen(false);
-              }}
-              generating={generatingPlan}
-              planError={planError}
-              gpsTracking={gpsTracking}
-              gpsError={gpsNavError}
-              gpsPosition={gpsPosition}
-              onToggleGpsTracking={() => setGpsTracking((v) => !v)}
-              onToggleSegmentVisited={handleToggleSegmentVisited}
-              onCompleteNextSegment={handleCompleteNextSegment}
-              onFocusSegment={handleFocusSegment}
-              onFocusPoint={handleFocusPoint}
-              onRegisterAt={(lat, lng) => {
-                setMobileNavOpen(false);
-                onNavigateRegisterAt(lat, lng);
-              }}
-              onResetPlan={handleResetSurveyPlan}
-              onClosePanel={() => setMobileNavOpen(false)}
-              teamRoom={teamRoom}
-              teamMemberId={teamMemberId}
-              teamMemberStats={teamMemberStats}
-              preferredTeamName={preferredTeamName}
-              pendingInviteCode={pendingInviteCode}
-              teamBusy={teamBusy}
-              teamError={teamError}
-              initialSetupTab={mobileNavSetupTab}
-              onCreateTeamRoom={async (name) => {
-                if (!effectivePlan) return;
-                await onCreateTeamRoom(effectivePlan, name);
-              }}
-              onJoinTeamRoom={async (code, name) => {
-                await onJoinTeamRoom(code, name);
-                setMobileNavOpen(false);
-              }}
-              onLeaveTeamRoom={onLeaveTeamRoom}
-              onTeamAutoSplit={async () => {
-                await onTeamSegmentAction({ type: 'auto_split' });
-              }}
-              onTeamSetFreeClaim={async () => {
-                await onTeamSegmentAction({ type: 'set_free_claim' });
-              }}
-              onClaimSegment={handleClaimSegment}
-            />
+            <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto" aria-hidden="true" />
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setMobileSheetView('navigator')}
+                className={`inline-flex items-center justify-center gap-1.5 py-2 min-h-[38px] text-xs font-semibold rounded-lg transition-colors ${
+                  mobileSheetView === 'navigator'
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600'
+                }`}
+              >
+                <Route className="w-3.5 h-3.5" />
+                調査ナビ
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileSheetView('history')}
+                className={`inline-flex items-center justify-center gap-1.5 py-2 min-h-[38px] text-xs font-semibold rounded-lg transition-colors tabular-nums ${
+                  mobileSheetView === 'history'
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                履歴({savedSurveys.length})
+              </button>
+            </div>
+
+            {mobileSheetView === 'navigator' ? (
+              <SurveyRouteNavigator
+                plan={effectivePlan}
+                bias={distributionBias}
+                displayMode={navDisplayMode}
+                onChangeDisplayMode={setNavDisplayMode}
+                draftMode={draftBoundaryMode}
+                onChangeDraftMode={(mode) => {
+                  setDraftBoundaryMode(mode);
+                  setPlanError(null);
+                }}
+                radiusCenter={radiusCenter}
+                radiusMeters={radiusMeters}
+                onChangeRadiusMeters={setRadiusMeters}
+                polygonPoints={polygonPoints}
+                onUndoPolygonPoint={() => setPolygonPoints((p) => p.slice(0, -1))}
+                onClearPolygonPoints={() => setPolygonPoints([])}
+                onUseCurrentMapCenter={() => {
+                  const c = mapRef.current?.getCenter();
+                  if (c) {
+                    setRadiusCenter({
+                      lat: Number(c.lat.toFixed(6)),
+                      lng: Number(c.lng.toFixed(6)),
+                    });
+                  }
+                }}
+                onGeneratePlan={async (boundary, name) => {
+                  await handleGenerateSurveyPlan(boundary, name);
+                  setMobileNavOpen(false);
+                }}
+                generating={generatingPlan}
+                planError={planError}
+                gpsTracking={gpsTracking}
+                gpsError={gpsNavError}
+                gpsPosition={gpsPosition}
+                walkedMeters={gpsTrail.walkedMeters}
+                elapsedMinutes={elapsedMinutes}
+                onToggleGpsTracking={() => setGpsTracking((v) => !v)}
+                onReorderFromCurrent={handleReorderFromCurrent}
+                onToggleSegmentVisited={handleToggleSegmentVisited}
+                onCompleteNextSegment={handleCompleteNextSegment}
+                onSkipSegment={handleSkipSegment}
+                onUnskipSegment={handleUnskipSegment}
+                onFocusSegment={handleFocusSegment}
+                onFocusPoint={handleFocusPoint}
+                onQuickLogAt={(lat, lng, seg) => {
+                  setMobileNavOpen(false);
+                  handleOpenQuickLog(lat, lng, seg);
+                }}
+                onFinishAndSummarize={() => void handleFinishAndSummarize()}
+                onResetPlan={handleResetSurveyPlan}
+                onClosePanel={() => setMobileNavOpen(false)}
+                teamRoom={teamRoom}
+                teamMemberId={teamMemberId}
+                teamMemberStats={teamMemberStats}
+                preferredTeamName={preferredTeamName}
+                pendingInviteCode={pendingInviteCode}
+                teamBusy={teamBusy}
+                teamError={teamError}
+                initialSetupTab={mobileNavSetupTab}
+                onCreateTeamRoom={async (name) => {
+                  if (!effectivePlan) return;
+                  await onCreateTeamRoom(effectivePlan, name);
+                }}
+                onJoinTeamRoom={async (code, name) => {
+                  await onJoinTeamRoom(code, name);
+                  setMobileNavOpen(false);
+                }}
+                onLeaveTeamRoom={onLeaveTeamRoom}
+                onTeamAutoSplit={async () => {
+                  await onTeamSegmentAction({ type: 'auto_split' });
+                }}
+                onTeamSetFreeClaim={async () => {
+                  await onTeamSegmentAction({ type: 'set_free_claim' });
+                }}
+                onClaimSegment={handleClaimSegment}
+                onOpenTeamQr={() => {
+                  setMobileNavOpen(false);
+                  setQrModalOpen(true);
+                }}
+              />
+            ) : (
+              <SurveyHistoryPanel
+                records={savedSurveys}
+                onOpenReport={(rec) => {
+                  setMobileNavOpen(false);
+                  setActiveReportModalRecord(rec);
+                }}
+                onResurveySameArea={handleResurveySameArea}
+                onDeleteRecord={(id) => void handleDeleteSavedSurvey(id)}
+                resurveyingId={resurveyingId}
+                isSignedIn={isSignedIn}
+                onSignIn={onSignIn}
+              />
+            )}
           </div>
         </div>
+      )}
+
+      {/* In-Map One-Handed Quick-Log Sheet */}
+      {quickLogState?.open && (
+        <SurveyQuickLogSheet
+          open={quickLogState.open}
+          location={quickLogState.location}
+          linkedSegment={quickLogState.segment}
+          onClose={() => setQuickLogState(null)}
+          onSubmit={handleSubmitQuickLog}
+          onOpenFullRegister={() => {
+            const loc = quickLogState.location;
+            setQuickLogState(null);
+            onNavigateRegisterAt(loc.lat, loc.lng);
+          }}
+        />
+      )}
+
+      {/* Offline SVG QR Invite Modal for Team Survey */}
+      {qrModalOpen && teamRoom && (
+        <TeamQrInviteModal
+          room={teamRoom}
+          onClose={() => setQrModalOpen(false)}
+        />
+      )}
+
+      {/* Post-Survey Inquiry Summary & Printable Proposal Report Modal */}
+      {activeReportModalRecord && (
+        <SurveyInquiryReportModal
+          record={activeReportModalRecord}
+          comparison={activeReportComparison}
+          onSaveEdits={(updated) => void handleUpdateSavedSurvey(updated)}
+          onClose={() => setActiveReportModalRecord(null)}
+        />
       )}
     </div>
   );

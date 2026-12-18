@@ -66,6 +66,20 @@ export type SurveyMethod = 'walking' | 'fixed_point' | 'cleanup_audit';
 
 export type NavTab = 'home' | 'map' | 'register' | 'analytics' | 'mypage';
 
+export type SurveyContextTagId =
+  | 'no_bin'
+  | 'vending_near'
+  | 'wind_trap'
+  | 'school_route'
+  | 'blind_spot'
+  | 'drain_risk';
+
+export type CleanReasonTagId =
+  | 'high_visibility'
+  | 'recent_cleanup'
+  | 'has_bin'
+  | 'low_traffic';
+
 export interface LitterReport {
   id: string;
   userId: string;
@@ -97,6 +111,9 @@ export interface LitterReport {
   hasFence?: boolean;
   footTraffic?: FootTraffic;
   cleanupState?: CleanupState;
+  contextTags?: SurveyContextTagId[];
+  surveyPlanId?: string;
+  segmentId?: string;
   source?: 'cloud' | 'local';
 }
 
@@ -642,3 +659,87 @@ export const SURVEY_METHOD_LABELS: Record<SurveyMethod, string> = {
   fixed_point: '定点継続調査',
   cleanup_audit: '清掃活動連動調査',
 };
+
+export interface SurveyTagMeta<T extends string> {
+  id: T;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}
+
+export const SURVEY_CONTEXT_TAG_META: Record<
+  SurveyContextTagId,
+  SurveyTagMeta<SurveyContextTagId>
+> = {
+  no_bin: {
+    id: 'no_bin',
+    label: 'ゴミ箱が見当たらない',
+    shortLabel: 'ゴミ箱なし',
+    hint: '持ち帰り・回収導線が不足している可能性',
+  },
+  vending_near: {
+    id: 'vending_near',
+    label: '自販機・店舗の前',
+    shortLabel: '自販機・店舗前',
+    hint: '購入・飲食直後の滞留発生点',
+  },
+  wind_trap: {
+    id: 'wind_trap',
+    label: '風が溜まる角・吹き溜まり',
+    shortLabel: '風だまり',
+    hint: '周囲から飛散したごみが集積しやすい地形',
+  },
+  school_route: {
+    id: 'school_route',
+    label: '通学路・人通りが多い道',
+    shortLabel: '通学路・動線',
+    hint: '歩行量が多く啓発効果が高い区間',
+  },
+  blind_spot: {
+    id: 'blind_spot',
+    label: '人目の少ない死角・植え込み',
+    shortLabel: '死角・植え込み',
+    hint: '視認性が低くポイ捨てや堆積が見逃されやすい',
+  },
+  drain_risk: {
+    id: 'drain_risk',
+    label: '排水溝・水辺へ流れやすい',
+    shortLabel: '水辺流出リスク',
+    hint: '降雨時に河川・海洋へ直接流出しやすい位置',
+  },
+};
+
+export const SURVEY_CONTEXT_TAG_LIST = Object.values(SURVEY_CONTEXT_TAG_META);
+
+export const CLEAN_REASON_TAG_META: Record<
+  CleanReasonTagId,
+  SurveyTagMeta<CleanReasonTagId>
+> = {
+  high_visibility: {
+    id: 'high_visibility',
+    label: '見通しが良く人目がある',
+    shortLabel: '見通し良好',
+    hint: '監視性が高くポイ捨て抑止が働いている',
+  },
+  recent_cleanup: {
+    id: 'recent_cleanup',
+    label: '地域や店舗の管理が行き届いている',
+    shortLabel: '管理・清掃良好',
+    hint: '定期的な掃き掃除や花壇管理がある',
+  },
+  has_bin: {
+    id: 'has_bin',
+    label: '回収ボックス・ゴミ箱が適切にある',
+    shortLabel: '回収箱あり',
+    hint: '捨て場が明確で散乱が起きにくい',
+  },
+  low_traffic: {
+    id: 'low_traffic',
+    label: '通行・滞留が少ない',
+    shortLabel: '通行少なめ',
+    hint: '飲食・喫煙の滞留が起きにくい環境',
+  },
+};
+
+export const CLEAN_REASON_TAG_LIST = Object.values(CLEAN_REASON_TAG_META);
+

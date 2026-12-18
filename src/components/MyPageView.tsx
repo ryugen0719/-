@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   Clock,
   Cloud,
   Download,
   Edit3,
   HardDrive,
+  Loader2,
   LogIn,
   LogOut,
   MapPin,
@@ -14,6 +16,7 @@ import {
   Search,
   Shield,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   CATEGORY_META,
@@ -40,6 +43,9 @@ interface MyPageViewProps {
   previewAdminMode: boolean;
   onTogglePreviewAdminMode: () => void;
   onSignIn: () => Promise<void>;
+  signingIn?: boolean;
+  authError?: string | null;
+  onClearAuthError?: () => void;
   onSignOut: () => Promise<void>;
   onUpdateDisplayName: (name: string) => Promise<void>;
   reports: LitterReport[];
@@ -73,6 +79,9 @@ export function MyPageView({
   previewAdminMode,
   onTogglePreviewAdminMode,
   onSignIn,
+  signingIn = false,
+  authError = null,
+  onClearAuthError,
   onSignOut,
   onUpdateDisplayName,
   reports,
@@ -232,11 +241,17 @@ export function MyPageView({
               <>
                 <button
                   type="button"
-                  onClick={onSignIn}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
+                  data-testid="mypage-google-signin-btn"
+                  disabled={signingIn}
+                  onClick={() => void onSignIn()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-xl whitespace-nowrap"
                 >
-                  <LogIn className="w-4 h-4" />
-                  Googleでログイン
+                  {signingIn ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <LogIn className="w-4 h-4" />
+                  )}
+                  {signingIn ? 'ログイン中...' : 'Googleでログイン'}
                 </button>
                 <button
                   type="button"
@@ -255,6 +270,29 @@ export function MyPageView({
             )}
           </div>
         </div>
+
+        {authError && !isSignedIn && (
+          <div
+            role="alert"
+            data-testid="mypage-auth-error"
+            className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">{authError}</p>
+            </div>
+            {onClearAuthError && (
+              <button
+                type="button"
+                onClick={onClearAuthError}
+                aria-label="エラーを閉じる"
+                className="p-1 rounded-lg hover:bg-rose-100 text-rose-500 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {isSignedIn && (
           <form

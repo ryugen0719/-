@@ -121,6 +121,13 @@ function sanitizeSharedReport(raw: unknown): LitterReport | null {
       r.cleanupState === 'routine'
         ? r.cleanupState
         : 'routine',
+    contextTags: Array.isArray(r.contextTags)
+      ? (r.contextTags
+          .filter((t): t is string => typeof t === 'string' && t.length <= 32)
+          .slice(0, 6) as LitterReport['contextTags'])
+      : undefined,
+    surveyPlanId: typeof r.surveyPlanId === 'string' ? r.surveyPlanId.slice(0, 64) : undefined,
+    segmentId: typeof r.segmentId === 'string' ? r.segmentId.slice(0, 64) : undefined,
     source: 'cloud',
   };
 }
@@ -133,6 +140,8 @@ function validatePlanPayload(raw: unknown): SurveyCoveragePlan | null {
   }
   return {
     id: typeof p.id === 'string' ? p.id.slice(0, 64) : `plan-${Date.now()}`,
+    areaGroupId: typeof p.areaGroupId === 'string' ? p.areaGroupId.slice(0, 64) : undefined,
+    roundNumber: typeof p.roundNumber === 'number' && p.roundNumber >= 1 ? Math.round(p.roundNumber) : 1,
     name: sanitizeDisplayName(p.name, '複数人調査ルート'),
     boundary: p.boundary,
     source: p.source === 'osm_roads' ? 'osm_roads' : 'grid_fallback',
@@ -146,8 +155,25 @@ function validatePlanPayload(raw: unknown): SurveyCoveragePlan | null {
       midpoint: isValidLatLng(s.midpoint) ? s.midpoint : { lat: 35.6138, lng: 139.6285 },
       orderIndex: typeof s.orderIndex === 'number' ? s.orderIndex : idx + 1,
       bearingLabel: typeof s.bearingLabel === 'string' ? s.bearingLabel.slice(0, 8) : '北',
-      visited: Boolean(s.visited),
+      visited: Boolean(s.visited && !s.skipped),
       visitedAt: typeof s.visitedAt === 'string' ? s.visitedAt.slice(0, 40) : undefined,
+      skipped: Boolean(s.skipped),
+      skipReason:
+        s.skipReason === 'construction' ||
+        s.skipReason === 'private' ||
+        s.skipReason === 'unsafe' ||
+        s.skipReason === 'other'
+          ? s.skipReason
+          : undefined,
+      skippedAt: typeof s.skippedAt === 'string' ? s.skippedAt.slice(0, 40) : undefined,
+      cleanReasonTag:
+        s.cleanReasonTag === 'high_visibility' ||
+        s.cleanReasonTag === 'recent_cleanup' ||
+        s.cleanReasonTag === 'has_bin' ||
+        s.cleanReasonTag === 'low_traffic'
+          ? s.cleanReasonTag
+          : undefined,
+      cleanNote: typeof s.cleanNote === 'string' ? s.cleanNote.slice(0, 140) : undefined,
     })),
     totalLengthMeters: Math.max(10, Math.round(Number(p.totalLengthMeters) || 100)),
     estimatedWalkMinutes: Math.max(1, Math.round(Number(p.estimatedWalkMinutes) || 10)),

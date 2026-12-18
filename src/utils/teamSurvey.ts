@@ -1,7 +1,8 @@
-import type { LitterReport } from '../types/litter';
+import type { CleanReasonTagId, LitterReport } from '../types/litter';
 import type {
   LatLngPoint,
   RoadSegment,
+  SegmentSkipReason,
   SurveyCoveragePlan,
 } from './surveyCoveragePlanner';
 
@@ -26,6 +27,13 @@ export interface TeamSegmentState {
   visitedByMemberId?: string;
   visitedByName?: string;
   visitedAt?: string;
+  skipped?: boolean;
+  skipReason?: SegmentSkipReason;
+  skippedByMemberId?: string;
+  skippedByName?: string;
+  skippedAt?: string;
+  cleanReasonTag?: CleanReasonTagId;
+  cleanNote?: string;
 }
 
 export interface TeamSurveyRoom {
@@ -65,6 +73,21 @@ export type TeamSegmentAction =
       type: 'complete';
       segmentId: string;
       memberId: string;
+      cleanReasonTag?: CleanReasonTagId;
+      cleanNote?: string;
+      nowIso?: string;
+    }
+  | {
+      type: 'skip';
+      segmentId: string;
+      memberId: string;
+      reason: SegmentSkipReason;
+      nowIso?: string;
+    }
+  | {
+      type: 'unskip';
+      segmentId: string;
+      memberId: string;
       nowIso?: string;
     }
   | {
@@ -88,17 +111,15 @@ export type TeamSegmentAction =
       nowIso?: string;
     };
 
-// Unambiguous uppercase alphanumeric characters (excludes 0/O/1/I/L)
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
-// High-contrast, distinct palette legible over light OpenStreetMap tiles
 export const TEAM_MEMBER_COLORS = [
-  '#0F766E', // Teal
-  '#4F46E5', // Indigo
-  '#D97706', // Amber
-  '#E11D48', // Rose
-  '#0284C7', // Sky
-  '#7C3AED', // Violet
+  '#0F766E',
+  '#4F46E5',
+  '#D97706',
+  '#E11D48',
+  '#0284C7',
+  '#7C3AED',
 ] as const;
 
 export function pickMemberColor(index: number): string {
@@ -136,19 +157,25 @@ export function createInitialSegmentStates(
   for (const seg of plan.segments) {
     states[seg.id] = {
       segmentId: seg.id,
-      visited: Boolean(seg.visited),
-      visitedByMemberId: seg.visited ? hostMemberId : undefined,
-      visitedByName: seg.visited ? hostDisplayName : undefined,
-      visitedAt: seg.visited ? seg.visitedAt : undefined,
+      visited: Boolean(seg.visited && !seg.skipped),
+      visitedByMemberId: seg.visited && !seg.skipped ? hostMemberId : undefined,
+      visitedByName: seg.visited && !seg.skipped ? hostDisplayName : undefined,
+      visitedAt: seg.visited && !seg.skipped ? seg.visitedAt : undefined,
+      skipped: Boolean(seg.skipped),
+      skipReason: seg.skipped ? seg.skipReason : undefined,
+      skippedByMemberId: seg.skipped ? hostMemberId : undefined,
+      skippedByName: seg.skipped ? hostDisplayName : undefined,
+      skippedAt: seg.skipped ? seg.skippedAt : undefined,
+      cleanReasonTag: seg.cleanReasonTag,
+      cleanNote: seg.cleanNote,
     };
   }
   return states;
 }
 
 /**
- * Evenly partitions all currently unvisited road segments across members
- * into spatially contiguous slices (using orderIndex and cumulative walking meters)
- * so teammates walk non-overlapping zones of balanced length.
+ * Evenly partitions all currently unvisited and non-skipped road segments across members
+ * into spatially contiguous slices so teammates walk non-overlapping zones of balanced length.
  */
 export function autoSplitSegmentsAcrossMembers(
   plan: SurveyCoveragePlan,
@@ -160,13 +187,17 @@ export function autoSplitSegmentsAcrossMembers(
     const existing = segmentStates[seg.id];
     nextStates[seg.id] = existing
       ? { ...existing }
-      : { segmentId: seg.id, visited: Boolean(seg.visited) };
+      : {
+          segmentId: seg.id,
+          visited: Boolean(seg.visited),
+          skipped: Boolean(seg.skipped),
+        };
   }
 
   if (members.length === 0) return nextStates;
 
   const unvisited = [...plan.segments]
-    .filter((s) => !nextStates[s.id]?.visited)
+    .filter((s) => !nextStates[s.id]?.visited && !nextStates[s.id]?.skipped)
     .sort((a, b) => a.orderIndex - b.orderIndex);
 
   if (unvisited.length === 0) return nextStates;
@@ -187,7 +218,6 @@ export function autoSplitSegmentsAcrossMembers(
     const remainingSegments = unvisited.length - i;
     const remainingMembers = orderedMembers.length - memberIdx;
 
-    // Ensure every remaining member gets at least 1 segment when segments >= members
     if (
       memberIdx < orderedMembers.length - 1 &&
       accumulatedMeters > 0 &&
@@ -232,7 +262,7 @@ export function applyTeamSegmentAction(
   if (action.type === 'set_free_claim') {
     const nextStates: Record<string, TeamSegmentState> = {};
     for (const [id, st] of Object.entries(room.segmentStates)) {
-      nextStates[id] = st.visited ? { ...st } : { ...st, assignedMemberId: undefined };
+      nextStates[id] = st.visited || st.skipped ? { ...st } : { ...st, assignedMemberId: undefined };
     }
     return {
       ...room,
@@ -250,7 +280,7 @@ export function applyTeamSegmentAction(
     const nextStates: Record<string, TeamSegmentState> = { ...room.segmentStates };
     for (const segId of action.segmentIds) {
       const cur = nextStates[segId];
-      if (!cur || cur.visited) continue;
+      if (!cur || cur.visited || cur.skipped) continue;
       nextStates[segId] = {
         ...cur,
         visited: true,
@@ -282,6 +312,39 @@ export function applyTeamSegmentAction(
       visitedByMemberId: member.memberId,
       visitedByName: member.displayName,
       visitedAt: nowIso,
+      skipped: false,
+      skipReason: undefined,
+      skippedByMemberId: undefined,
+      skippedByName: undefined,
+      skippedAt: undefined,
+      cleanReasonTag: action.cleanReasonTag ?? targetState.cleanReasonTag,
+      cleanNote:
+        typeof action.cleanNote === 'string'
+          ? action.cleanNote.trim().slice(0, 140) || undefined
+          : targetState.cleanNote,
+    };
+  } else if (action.type === 'skip') {
+    updatedState = {
+      ...targetState,
+      visited: false,
+      visitedByMemberId: undefined,
+      visitedByName: undefined,
+      visitedAt: undefined,
+      assignedMemberId: undefined,
+      skipped: true,
+      skipReason: action.reason,
+      skippedByMemberId: member.memberId,
+      skippedByName: member.displayName,
+      skippedAt: nowIso,
+    };
+  } else if (action.type === 'unskip') {
+    updatedState = {
+      ...targetState,
+      skipped: false,
+      skipReason: undefined,
+      skippedByMemberId: undefined,
+      skippedByName: undefined,
+      skippedAt: undefined,
     };
   } else if (action.type === 'toggle_visited') {
     const nextVisited = !targetState.visited;
@@ -291,9 +354,13 @@ export function applyTeamSegmentAction(
       visitedByMemberId: nextVisited ? member.memberId : undefined,
       visitedByName: nextVisited ? member.displayName : undefined,
       visitedAt: nextVisited ? nowIso : undefined,
+      skipped: false,
+      skipReason: undefined,
+      skippedByMemberId: undefined,
+      skippedByName: undefined,
+      skippedAt: undefined,
     };
   } else {
-    // claim: assign unvisited segment to this member (or unclaim if already theirs)
     const alreadyMine = targetState.assignedMemberId === member.memberId;
     updatedState = {
       ...targetState,
@@ -325,29 +392,34 @@ export function mergeTeamPlanWithSegmentStates(
       if (!st) return seg;
       return {
         ...seg,
-        visited: st.visited,
+        visited: Boolean(st.visited && !st.skipped),
         visitedAt: st.visitedAt,
+        skipped: Boolean(st.skipped),
+        skipReason: st.skipReason,
+        skippedAt: st.skippedAt,
+        cleanReasonTag: st.cleanReasonTag,
+        cleanNote: st.cleanNote,
       };
     }),
   };
 }
 
-/**
- * Selects the best next unvisited segment for a specific teammate:
- * 1. First unvisited segment assigned/claimed by this member
- * 2. First unvisited unassigned segment
- * 3. Any remaining unvisited segment (help mode)
- */
 export function selectNextSegmentForMember(
   plan: SurveyCoveragePlan,
   segmentStates: Record<string, TeamSegmentState>,
   memberId: string,
 ): { segment: RoadSegment | null; isOwnAssignment: boolean; isHelpingTeammate: boolean } {
   const ordered = [...plan.segments].sort((a, b) => a.orderIndex - b.orderIndex);
+  const isAvailable = (seg: RoadSegment) => {
+    const st = segmentStates[seg.id];
+    const visited = st?.visited ?? seg.visited;
+    const skipped = st?.skipped ?? seg.skipped;
+    return !visited && !skipped;
+  };
 
   const ownNext = ordered.find((seg) => {
     const st = segmentStates[seg.id];
-    return !(st?.visited ?? seg.visited) && st?.assignedMemberId === memberId;
+    return isAvailable(seg) && st?.assignedMemberId === memberId;
   });
   if (ownNext) {
     return { segment: ownNext, isOwnAssignment: true, isHelpingTeammate: false };
@@ -355,16 +427,13 @@ export function selectNextSegmentForMember(
 
   const unassignedNext = ordered.find((seg) => {
     const st = segmentStates[seg.id];
-    return !(st?.visited ?? seg.visited) && !st?.assignedMemberId;
+    return isAvailable(seg) && !st?.assignedMemberId;
   });
   if (unassignedNext) {
     return { segment: unassignedNext, isOwnAssignment: false, isHelpingTeammate: false };
   }
 
-  const helpNext = ordered.find((seg) => {
-    const st = segmentStates[seg.id];
-    return !(st?.visited ?? seg.visited);
-  });
+  const helpNext = ordered.find((seg) => isAvailable(seg));
   if (helpNext) {
     return { segment: helpNext, isOwnAssignment: false, isHelpingTeammate: true };
   }
@@ -387,8 +456,9 @@ export function computeTeamMemberStats(
 
     for (const seg of room.plan.segments) {
       const st = room.segmentStates[seg.id];
-      const visited = st?.visited ?? seg.visited;
-      if (st?.assignedMemberId === member.memberId) {
+      const visited = Boolean((st?.visited ?? seg.visited) && !(st?.skipped ?? seg.skipped));
+      const skipped = Boolean(st?.skipped ?? seg.skipped);
+      if (st?.assignedMemberId === member.memberId && !skipped) {
         assignedTotal += 1;
         if (!visited) assignedRemaining += 1;
       }

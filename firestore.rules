@@ -58,7 +58,7 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // Validation Blueprint: Litter Report (includes spotType micro-location)
+    // Validation Blueprint: Litter Report (includes spotType and inquiry context fields)
     function isValidReport(data) {
       return data.keys().hasAll([
           'userId', 'anonymousReporterId', 'reporterDisplayName',
@@ -73,7 +73,8 @@ service cloud.firestore {
           'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt',
           'createdAt', 'updatedAt', 'status', 'revisionCount',
           'hasTrashBin', 'nearDrain', 'hasShrubs', 'hasFence',
-          'footTraffic', 'cleanupState'
+          'footTraffic', 'cleanupState',
+          'contextTags', 'surveyPlanId', 'segmentId'
         ]) &&
         isValidId(data.userId) &&
         data.anonymousReporterId is string && data.anonymousReporterId.size() >= 4 && data.anonymousReporterId.size() <= 32 && data.anonymousReporterId.matches('^[A-Z0-9\\-]+$') &&
@@ -103,7 +104,10 @@ service cloud.firestore {
         (!('hasShrubs' in data) || data.hasShrubs is bool) &&
         (!('hasFence' in data) || data.hasFence is bool) &&
         (!('footTraffic' in data) || data.footTraffic in ['low', 'medium', 'high']) &&
-        (!('cleanupState' in data) || data.cleanupState in ['before_cleanup', 'after_cleanup', 'routine']);
+        (!('cleanupState' in data) || data.cleanupState in ['before_cleanup', 'after_cleanup', 'routine']) &&
+        (!('contextTags' in data) || (data.contextTags is list && data.contextTags.size() <= 6 && data.contextTags.hasOnly(['no_bin', 'vending_near', 'wind_trap', 'school_route', 'blind_spot', 'drain_risk']))) &&
+        (!('surveyPlanId' in data) || (data.surveyPlanId is string && data.surveyPlanId.size() >= 1 && data.surveyPlanId.size() <= 64 && data.surveyPlanId.matches('^[a-zA-Z0-9_\\-]+$'))) &&
+        (!('segmentId' in data) || (data.segmentId is string && data.segmentId.size() >= 1 && data.segmentId.size() <= 64 && data.segmentId.matches('^[a-zA-Z0-9_\\-]+$')));
     }
 
     // Validation Blueprint: Survey Area
@@ -156,6 +160,46 @@ service cloud.firestore {
         data.visitedSegments is int && data.visitedSegments >= 0 && data.visitedSegments <= data.totalSegments &&
         data.totalLengthMeters is number && data.totalLengthMeters >= 10 && data.totalLengthMeters <= 50000 &&
         data.status in ['active', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Saved Field Survey Record & Inquiry Report
+    function isValidSurveyRecord(data) {
+      return data.keys().hasAll([
+          'userId', 'areaGroupId', 'roundNumber', 'title', 'conductedAt',
+          'durationMinutes', 'walkedMeters', 'participantNames', 'isTeamSurvey',
+          'planSnapshot', 'biasSnapshot', 'matchedReports', 'inquirySummary',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'areaGroupId', 'roundNumber', 'title', 'conductedAt',
+          'durationMinutes', 'walkedMeters', 'participantNames', 'isTeamSurvey',
+          'roomCode', 'planSnapshot', 'biasSnapshot', 'matchedReports', 'inquirySummary',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.areaGroupId is string && data.areaGroupId.size() >= 1 && data.areaGroupId.size() <= 64 && data.areaGroupId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 1000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.conductedAt is string && data.conductedAt.size() >= 10 && data.conductedAt.size() <= 40 &&
+        data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 1440 &&
+        data.walkedMeters is number && data.walkedMeters >= 0 && data.walkedMeters <= 200000 &&
+        data.participantNames is list && data.participantNames.size() >= 1 && data.participantNames.size() <= 20 &&
+        data.participantNames[0] is string && data.participantNames[0].size() >= 1 && data.participantNames[0].size() <= 60 &&
+        data.isTeamSurvey is bool &&
+        (!('roomCode' in data) || (data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]{6}$'))) &&
+        data.planSnapshot is map &&
+        data.planSnapshot.keys().hasAll(['id', 'name', 'boundary', 'segments']) &&
+        data.planSnapshot.segments is list && data.planSnapshot.segments.size() >= 1 && data.planSnapshot.segments.size() <= 90 &&
+        data.biasSnapshot is map &&
+        data.biasSnapshot.keys().hasAll(['coveragePct', 'totalMatchedReports', 'reportsPer100m']) &&
+        data.matchedReports is list && data.matchedReports.size() <= 300 &&
+        data.inquirySummary is map &&
+        data.inquirySummary.keys().hasAll(['keyFinding', 'reflectionNote', 'proposals']) &&
+        data.inquirySummary.keyFinding is string && data.inquirySummary.keyFinding.size() <= 1000 &&
+        data.inquirySummary.reflectionNote is string && data.inquirySummary.reflectionNote.size() <= 4000 &&
+        data.inquirySummary.proposals is list && data.inquirySummary.proposals.size() <= 20 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -241,7 +285,8 @@ service cloud.firestore {
               'quantityLevel', 'shotScale', 'countType', 'condition', 'environment',
               'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt', 'updatedAt',
               'revisionCount', 'hasTrashBin', 'nearDrain', 'hasShrubs',
-              'hasFence', 'footTraffic', 'cleanupState'
+              'hasFence', 'footTraffic', 'cleanupState',
+              'contextTags', 'surveyPlanId', 'segmentId'
             ])
           ) ||
           (
@@ -251,7 +296,8 @@ service cloud.firestore {
               'quantityLevel', 'shotScale', 'countType', 'condition', 'environment',
               'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt', 'updatedAt',
               'status', 'revisionCount', 'hasTrashBin', 'nearDrain',
-              'hasShrubs', 'hasFence', 'footTraffic', 'cleanupState'
+              'hasShrubs', 'hasFence', 'footTraffic', 'cleanupState',
+              'contextTags', 'surveyPlanId', 'segmentId'
             ])
           )
         );
@@ -343,6 +389,49 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidId(roomCode);
+    }
+
+    // Saved Field Survey Archives & Inquiry Reports
+    match /surveyRecords/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (
+        existing().userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(recordId) &&
+        isValidSurveyRecord(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(recordId) &&
+        isValidSurveyRecord(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().areaGroupId == existing().areaGroupId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'inquirySummary', 'updatedAt'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'inquirySummary', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(recordId) && (
+        isAdmin() ||
+        (isVerified() && existing().userId == request.auth.uid)
+      );
     }
   }
 }

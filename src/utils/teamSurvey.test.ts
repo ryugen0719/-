@@ -197,3 +197,47 @@ test('computeTeamMemberStats and mergeTeamReports aggregate completions and dedu
   assert.equal(s2?.completedMeters, 90);
   assert.equal(s2?.reportCount, 0);
 });
+
+test('applyTeamSegmentAction handles skip, unskip, and clean-reason completion cleanly', () => {
+  const members = [makeMember('m1', '田中', true, 0), makeMember('m2', '佐藤', false, 1)];
+  let room = makeRoom([100, 100, 100], members);
+  room = applyTeamSegmentAction(room, { type: 'auto_split' });
+
+  // m1 skips seg-1 due to construction -> skipped synced to plan and excluded from next selection
+  room = applyTeamSegmentAction(room, {
+    type: 'skip',
+    segmentId: 'seg-1',
+    memberId: 'm1',
+    reason: 'construction',
+    nowIso: '2026-12-18T03:00:00.000Z',
+  });
+  assert.equal(room.segmentStates['seg-1'].skipped, true);
+  assert.equal(room.segmentStates['seg-1'].skipReason, 'construction');
+  assert.equal(room.plan.segments[0].skipped, true);
+
+  const nextAfterSkip = selectNextSegmentForMember(room.plan, room.segmentStates, 'm1');
+  assert.notEqual(nextAfterSkip.segment?.id, 'seg-1');
+
+  // Unskipping restores seg-1 as available
+  room = applyTeamSegmentAction(room, {
+    type: 'unskip',
+    segmentId: 'seg-1',
+    memberId: 'm1',
+  });
+  assert.equal(room.segmentStates['seg-1'].skipped, false);
+  assert.equal(room.plan.segments[0].skipped, false);
+
+  // Completing with cleanReasonTag and cleanNote persists metadata on segmentState and merged plan
+  room = applyTeamSegmentAction(room, {
+    type: 'complete',
+    segmentId: 'seg-2',
+    memberId: 'm2',
+    cleanReasonTag: 'recent_cleanup',
+    cleanNote: '町内会清掃直後できれい',
+  });
+  assert.equal(room.segmentStates['seg-2'].visited, true);
+  assert.equal(room.segmentStates['seg-2'].cleanReasonTag, 'recent_cleanup');
+  assert.equal(room.plan.segments[1].cleanReasonTag, 'recent_cleanup');
+  assert.equal(room.plan.segments[1].cleanNote, '町内会清掃直後できれい');
+});
+

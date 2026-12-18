@@ -14,15 +14,20 @@ import {
   auth,
   createCloudReport,
   createCloudSurveyArea,
+  createCloudSurveyRecord,
   createCloudSurveySession,
   deleteCloudReport,
+  deleteCloudSurveyRecord,
   ensureUserProfile,
   fetchSurveyAreas,
   fetchSurveySessions,
+  formatFirebaseAuthError,
   logOutUser,
   signInWithGoogle,
   subscribeReports,
+  subscribeSurveyRecords,
   updateCloudReport,
+  updateCloudSurveyRecord,
   updateUserDisplayName,
   uploadReportPhoto,
 } from './lib/firebase';
@@ -43,10 +48,17 @@ import type {
 } from './types/litter';
 import { buildAnonymizedCsv } from './utils/litterAnalytics';
 import { deleteLocalPhoto, saveLocalPhoto } from './utils/localPhotoStore';
+import { haversineMeters } from './utils/surveyCoveragePlanner';
+import {
+  loadSavedSurveyRecords,
+  saveSavedSurveyRecords,
+  type SavedSurveyRecord,
+} from './utils/surveyInquiryReport';
 import { mergeTeamReports } from './utils/teamSurvey';
 import { useTeamSurveyRoom } from './hooks/useTeamSurveyRoom';
 import { HomeView } from './components/HomeView';
 import { LitterMapView } from './components/LitterMapView';
+import type { QuickSurveyLogPayload } from './components/SurveyQuickLogSheet';
 import { RegisterReportView } from './components/RegisterReportView';
 import type { BatchRegisterSubmitItem } from './components/BulkPhotoRegister';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -119,6 +131,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('map');
   const [returnTabAfterEdit, setReturnTabAfterEdit] = useState<NavTab>('map');
   const [authReady, setAuthReady] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [previewAdminMode, setPreviewAdminMode] = useState(false);
@@ -127,6 +141,10 @@ export default function App() {
     loadUserRecordsPurgingDummy(LOCAL_REPORTS_KEY, LEGACY_REPORT_KEYS, SEED_REPORTS),
   );
   const [cloudReports, setCloudReports] = useState<LitterReport[]>([]);
+  const [localSurveyRecords, setLocalSurveyRecords] = useState<SavedSurveyRecord[]>(() =>
+    loadSavedSurveyRecords(),
+  );
+  const [cloudSurveyRecords, setCloudSurveyRecords] = useState<SavedSurveyRecord[]>([]);
 
   const [areas, setAreas] = useState<SurveyArea[]>(() =>
     loadLocalJson(LOCAL_AREAS_KEY, SEED_SURVEY_AREAS),
@@ -220,6 +238,10 @@ export default function App() {
     }
   }, [sessions]);
 
+  useEffect(() => {
+    saveSavedSurveyRecords(localSurveyRecords);
+  }, [localSurveyRecords]);
+
   // Firebase Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -242,6 +264,7 @@ export default function App() {
       } else {
         setUserProfile(null);
         setCloudReports([]);
+        setCloudSurveyRecords([]);
       }
       setAuthReady(true);
     });
@@ -253,11 +276,20 @@ export default function App() {
     if (!authReady || !firebaseUser || !userProfile) return;
     const isCloudAdmin = userProfile.role === 'admin';
 
-    const unsub = subscribeReports(
+    const unsubReports = subscribeReports(
       isCloudAdmin,
       (items) => setCloudReports(items),
       () => {
         showToast('クラウドデータの同期中に権限エラーが発生しました。');
+      },
+    );
+
+    const unsubSurveyRecords = subscribeSurveyRecords(
+      firebaseUser.uid,
+      isCloudAdmin,
+      (items) => setCloudSurveyRecords(items),
+      () => {
+        showToast('調査履歴のクラウド同期中にエラーが発生しました。');
       },
     );
 
@@ -287,7 +319,10 @@ export default function App() {
         // Keep seeded sessions gracefully
       });
 
-    return unsub;
+    return () => {
+      unsubReports();
+      unsubSurveyRecords();
+    };
   }, [authReady, firebaseUser, userProfile, showToast]);
 
   // Merge cloud reports, local reports, and live team survey shared reports (deduplicated by id)
@@ -300,6 +335,160 @@ export default function App() {
         })();
     return team.room ? mergeTeamReports(base, team.room.sharedReports) : base;
   }, [isSignedIn, cloudReports, localReports, team.room]);
+
+  // Merge cloud and local saved survey records (deduplicated by id, newest first)
+  const savedSurveys = useMemo(() => {
+    const merged = !isSignedIn
+      ? localSurveyRecords
+      : (() => {
+          const cloudIds = new Set(cloudSurveyRecords.map((r) => r.id));
+          return [
+            ...cloudSurveyRecords,
+            ...localSurveyRecords.filter((r) => !cloudIds.has(r.id)),
+          ];
+        })();
+    return [...merged].sort((a, b) => b.conductedAt.localeCompare(a.conductedAt));
+  }, [isSignedIn, cloudSurveyRecords, localSurveyRecords]);
+
+  // One-time sync of locally created guest records up to Firestore when the user signs in
+  const syncLocalDataToCloud = useCallback(
+    async (user: User, profile: UserProfile) => {
+      let syncedReports = 0;
+      let syncedSurveys = 0;
+
+      const unsyncedReports = localReports.filter((r) => r.source !== 'cloud');
+      for (const rep of unsyncedReports.slice(0, 50)) {
+        try {
+          await createCloudReport({
+            ...rep,
+            userId: user.uid,
+            anonymousReporterId: profile.anonymousId,
+            reporterDisplayName: profile.displayName,
+            status: 'published',
+            revisionCount: 0,
+          });
+          syncedReports += 1;
+        } catch {
+          // Skip items that already exist or cannot be uploaded
+        }
+      }
+      if (syncedReports > 0) {
+        setLocalReports((prev) =>
+          prev.map((r) =>
+            unsyncedReports.some((u) => u.id === r.id)
+              ? { ...r, userId: user.uid, source: 'cloud' }
+              : r,
+          ),
+        );
+      }
+
+      for (const rec of localSurveyRecords.slice(0, 20)) {
+        try {
+          await createCloudSurveyRecord(user.uid, rec);
+          syncedSurveys += 1;
+        } catch {
+          // Skip already-synced items
+        }
+      }
+
+      if (syncedReports > 0 || syncedSurveys > 0) {
+        showToast(
+          `端末に保存されていたデータ（記録${syncedReports}件・調査履歴${syncedSurveys}件）をクラウドへ同期しました。`,
+        );
+      }
+    },
+    [localReports, localSurveyRecords, showToast],
+  );
+
+  const handleSignInWithGoogle = useCallback(async () => {
+    if (signingIn) return;
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      const cred = await signInWithGoogle();
+      setFirebaseUser(cred.user);
+      const profile = await ensureUserProfile(cred.user);
+      setUserProfile(profile);
+      setAuthError(null);
+      showToast('Googleアカウントでログインしました。');
+      void syncLocalDataToCloud(cred.user, profile);
+    } catch (err: unknown) {
+      const parsed = formatFirebaseAuthError(err);
+      console.error('[Auth] Google sign-in failed:', parsed.code, err);
+      if (!parsed.isCancelled) {
+        setAuthError(parsed.message);
+      }
+      showToast(parsed.message);
+    } finally {
+      setSigningIn(false);
+    }
+  }, [signingIn, showToast, syncLocalDataToCloud]);
+
+  const handleSaveSurveyRecord = useCallback(
+    async (record: SavedSurveyRecord) => {
+      setLocalSurveyRecords((prev) => [
+        record,
+        ...prev.filter((item) => item.id !== record.id),
+      ]);
+      if (isSignedIn && firebaseUser) {
+        try {
+          await createCloudSurveyRecord(firebaseUser.uid, record);
+          showToast('調査記録と探究レポートをクラウドに保存しました。');
+          return;
+        } catch {
+          showToast('クラウド保存に失敗したため、この端末に保存しました。');
+          return;
+        }
+      }
+      showToast('調査記録と探究レポートをこの端末に保存しました。');
+    },
+    [isSignedIn, firebaseUser, showToast],
+  );
+
+  const handleUpdateSurveyRecord = useCallback(
+    async (updated: SavedSurveyRecord) => {
+      setLocalSurveyRecords((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      if (isSignedIn && firebaseUser) {
+        try {
+          await updateCloudSurveyRecord(updated.id, {
+            title: updated.title,
+            inquirySummary: updated.inquirySummary,
+          });
+          showToast('探究レポートの編集内容をクラウドに保存しました。');
+          return;
+        } catch {
+          // If the doc wasn't created in cloud yet, create it cleanly
+          try {
+            await createCloudSurveyRecord(firebaseUser.uid, updated);
+            showToast('探究レポートをクラウドに保存しました。');
+            return;
+          } catch {
+            showToast('編集内容をこの端末に保存しました。');
+            return;
+          }
+        }
+      }
+      showToast('探究レポートの編集内容を保存しました。');
+    },
+    [isSignedIn, firebaseUser, showToast],
+  );
+
+  const handleDeleteSurveyRecord = useCallback(
+    async (recordId: string) => {
+      setLocalSurveyRecords((prev) => prev.filter((item) => item.id !== recordId));
+      if (isSignedIn && firebaseUser) {
+        try {
+          await deleteCloudSurveyRecord(recordId);
+        } catch {
+          // Ignore if record was local-only
+        }
+      }
+      showToast('調査履歴を削除しました。');
+    },
+    [isSignedIn, firebaseUser, showToast],
+  );
 
   const handleSubmitReport = async (
     data: {
@@ -323,6 +512,9 @@ export default function App() {
       hasFence?: boolean;
       footTraffic?: LitterReport['footTraffic'];
       cleanupState?: LitterReport['cleanupState'];
+      contextTags?: LitterReport['contextTags'];
+      surveyPlanId?: string;
+      segmentId?: string;
       existingImageUrl?: string;
       photoHash?: string;
       photoBlob?: Blob | null;
@@ -377,10 +569,20 @@ export default function App() {
         hasFence: data.hasFence,
         footTraffic: data.footTraffic,
         cleanupState: data.cleanupState,
+        contextTags: data.contextTags ?? target?.contextTags,
+        surveyPlanId: data.surveyPlanId ?? target?.surveyPlanId,
+        segmentId: data.segmentId ?? target?.segmentId,
       };
 
       if (isSignedIn && target?.source === 'cloud') {
-        await updateCloudReport(editingId, updates);
+        try {
+          await updateCloudReport(editingId, updates);
+        } catch {
+          setLocalReports((prev) =>
+            prev.map((r) => (r.id === editingId ? { ...r, ...updates } : r)),
+          );
+          showToast('クラウド更新に失敗したため端末側に保存しました。');
+        }
       } else {
         setLocalReports((prev) =>
           prev.map((r) => (r.id === editingId ? { ...r, ...updates } : r)),
@@ -426,11 +628,21 @@ export default function App() {
       hasFence: data.hasFence,
       footTraffic: data.footTraffic,
       cleanupState: data.cleanupState,
+      contextTags: data.contextTags,
+      surveyPlanId: data.surveyPlanId,
+      segmentId: data.segmentId,
       source: isSignedIn ? 'cloud' : 'local',
     };
 
+    let savedToCloud = false;
     if (isSignedIn) {
-      await createCloudReport(newReport);
+      try {
+        await createCloudReport(newReport);
+        savedToCloud = true;
+      } catch {
+        // Fallback to local storage so field observations are never lost
+        setLocalReports((prev) => [{ ...newReport, source: 'local' }, ...prev]);
+      }
     } else {
       setLocalReports((prev) => [newReport, ...prev]);
     }
@@ -441,7 +653,11 @@ export default function App() {
 
     if (options?.continueAfterSubmit) {
       if (!options.silentToast) {
-        showToast('登録しました。続けて次のゴミを記録できます。');
+        showToast(
+          savedToCloud
+            ? 'クラウドに記録しました。続けて次のゴミを記録できます。'
+            : '登録しました。続けて次のゴミを記録できます。',
+        );
       }
       return newReport;
     }
@@ -450,9 +666,9 @@ export default function App() {
     setMapFocusTarget({ lat: data.latitude, lng: data.longitude, zoom: 17 });
     setActiveTab('map');
     showToast(
-      isSignedIn
-        ? '調査データを共有データベースへ登録しました。'
-        : '調査データを登録し、マップと統計へ反映しました。',
+      savedToCloud
+        ? '調査データを共有データベースへ保存しました。'
+        : '調査データを保存し、マップと統計へ反映しました。',
     );
     return newReport;
   };
@@ -518,8 +734,17 @@ export default function App() {
         source: isSignedIn ? 'cloud' : 'local',
       };
 
+      let savedBatchToCloud = false;
       if (isSignedIn) {
-        await createCloudReport(newReport);
+        try {
+          await createCloudReport(newReport);
+          savedBatchToCloud = true;
+        } catch {
+          setLocalReports((prev) => [{ ...newReport, source: 'local' }, ...prev]);
+        }
+      }
+      if (!savedBatchToCloud && !isSignedIn) {
+        // Added in bulk below for guest mode
       }
       if (team.room) {
         void team.broadcastReport(newReport);
@@ -651,10 +876,14 @@ export default function App() {
     };
 
     if (isSignedIn) {
-      await createCloudSurveySession(newSession);
+      try {
+        await createCloudSurveySession(newSession);
+      } catch {
+        // Keep locally persisted session even if offline
+      }
     }
     setSessions((prev) => [newSession, ...prev]);
-    showToast(`調査活動（${input.durationMinutes}分）を記録しました。`);
+    showToast(`調査活動（${input.durationMinutes}分）を保存しました。`);
   };
 
   const handleAddSurveyArea = async (input: {
@@ -831,6 +1060,46 @@ export default function App() {
               setRegisterInitialLoc({ lat, lng });
               setActiveTab('register');
             }}
+            onQuickSaveReport={async (payload: QuickSurveyLogPayload, surveyPlanId?: string) => {
+              let nearestAreaId = areas[0]?.id ?? 'area-default';
+              let bestDist = Infinity;
+              for (const area of areas) {
+                const d = haversineMeters(
+                  { lat: payload.latitude, lng: payload.longitude },
+                  { lat: area.centerLat, lng: area.centerLng },
+                );
+                if (d < bestDist) {
+                  bestDist = d;
+                  nearestAreaId = area.id;
+                }
+              }
+              return handleSubmitReport(
+                {
+                  ...payload,
+                  count: null,
+                  countType: 'visual',
+                  areaId: nearestAreaId,
+                  observedAt: new Date().toISOString(),
+                  cleanupState: 'routine',
+                  surveyPlanId,
+                },
+                undefined,
+                { continueAfterSubmit: true, silentToast: true },
+              );
+            }}
+            onUndoQuickReport={handleUndoReport}
+            onRecordWalkSession={handleAddSurveySession}
+            savedSurveys={savedSurveys}
+            onSaveSurveyRecord={handleSaveSurveyRecord}
+            onUpdateSurveyRecord={handleUpdateSurveyRecord}
+            onDeleteSurveyRecord={handleDeleteSurveyRecord}
+            isSignedIn={isSignedIn}
+            onSignIn={handleSignInWithGoogle}
+            currentUserDisplayName={
+              userProfile?.displayName ??
+              team.currentMember?.displayName ??
+              (team.preferredName || '調査員')
+            }
             teamRoom={team.room}
             teamMemberId={team.memberId}
             preferredTeamName={team.preferredName}
@@ -943,29 +1212,10 @@ export default function App() {
             isAdmin={isAdmin}
             previewAdminMode={previewAdminMode}
             onTogglePreviewAdminMode={() => setPreviewAdminMode((v) => !v)}
-            onSignIn={async () => {
-              try {
-                await signInWithGoogle();
-                showToast('Googleアカウントでログインしました。');
-              } catch (err: unknown) {
-                const code =
-                  typeof err === 'object' && err !== null && 'code' in err
-                    ? String((err as { code?: unknown }).code)
-                    : '';
-                if (
-                  code === 'auth/popup-closed-by-user' ||
-                  code === 'auth/cancelled-popup-request'
-                ) {
-                  showToast('ログインをキャンセルしました。');
-                } else if (code === 'auth/popup-blocked') {
-                  showToast(
-                    'ポップアップがブロックされました。ブラウザの設定でポップアップを許可してください。',
-                  );
-                } else {
-                  showToast('ログインに失敗しました。時間をおいて再度お試しください。');
-                }
-              }
-            }}
+            onSignIn={handleSignInWithGoogle}
+            signingIn={signingIn}
+            authError={authError}
+            onClearAuthError={() => setAuthError(null)}
             onSignOut={async () => {
               try {
                 await logOutUser();

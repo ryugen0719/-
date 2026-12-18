@@ -57,3 +57,18 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  header,
+  nav,
+  [data-testid="litter-map-canvas"],
+  aside {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+}
+

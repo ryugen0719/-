@@ -80,7 +80,10 @@
         "hasShrubs": { "type": "boolean" },
         "hasFence": { "type": "boolean" },
         "footTraffic": { "type": "string", "enum": ["low", "medium", "high"] },
-        "cleanupState": { "type": "string", "enum": ["before_cleanup", "after_cleanup", "routine"] }
+        "cleanupState": { "type": "string", "enum": ["before_cleanup", "after_cleanup", "routine"] },
+        "contextTags": { "type": "array", "description": "Inquiry context tags observed on-site (max 6)." },
+        "surveyPlanId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "segmentId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" }
       },
       "required": [
         "userId",
@@ -165,6 +168,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SurveyRecord": {
+      "title": "SurveyRecord",
+      "description": "Saved road-following survey archive with distribution bias snapshot, inquiry proposals, and re-survey comparison metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "areaGroupId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roundNumber": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "conductedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "durationMinutes": { "type": "number" },
+        "walkedMeters": { "type": "number" },
+        "participantNames": { "type": "array" },
+        "isTeamSurvey": { "type": "boolean" },
+        "roomCode": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "planSnapshot": { "type": "object" },
+        "biasSnapshot": { "type": "object" },
+        "matchedReports": { "type": "array" },
+        "inquirySummary": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "areaGroupId",
+        "roundNumber",
+        "title",
+        "conductedAt",
+        "durationMinutes",
+        "walkedMeters",
+        "participantNames",
+        "isTeamSurvey",
+        "planSnapshot",
+        "biasSnapshot",
+        "matchedReports",
+        "inquirySummary",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -191,6 +234,10 @@
     "/teamSurveys/{roomCode}": {
       "schema": { "$ref": "#/entities/TeamSurvey" },
       "description": "Collaborative multi-user survey room summary records."
+    },
+    "/surveyRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/SurveyRecord" },
+      "description": "Saved field survey archives, inquiry reports, and same-area Before/After comparison snapshots."
     }
   }
 }

@@ -1,0 +1,348 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'taach_7@hotmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprint: Public User Profile (No PII)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'anonymousId', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'anonymousId', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.anonymousId is string && data.anonymousId.size() >= 4 && data.anonymousId.size() <= 32 && data.anonymousId.matches('^[A-Z0-9\\-]+$') &&
+        data.role in ['participant', 'admin'] &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: Private User PII
+    function isValidPrivateAccount(data) {
+      return data.keys().hasAll(['email', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Litter Report (includes spotType micro-location)
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'userId', 'anonymousReporterId', 'reporterDisplayName',
+          'latitude', 'longitude', 'category', 'quantityLevel',
+          'countType', 'condition', 'environment', 'areaId',
+          'observedAt', 'createdAt', 'updatedAt', 'status', 'revisionCount'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'anonymousReporterId', 'reporterDisplayName',
+          'latitude', 'longitude', 'category', 'subCategory', 'count',
+          'quantityLevel', 'shotScale', 'countType', 'condition', 'environment',
+          'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt',
+          'createdAt', 'updatedAt', 'status', 'revisionCount',
+          'hasTrashBin', 'nearDrain', 'hasShrubs', 'hasFence',
+          'footTraffic', 'cleanupState'
+        ]) &&
+        isValidId(data.userId) &&
+        data.anonymousReporterId is string && data.anonymousReporterId.size() >= 4 && data.anonymousReporterId.size() <= 32 && data.anonymousReporterId.matches('^[A-Z0-9\\-]+$') &&
+        data.reporterDisplayName is string && data.reporterDisplayName.size() >= 1 && data.reporterDisplayName.size() <= 60 &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        data.category in ['pet_bottle', 'plastic', 'plastic_fragment', 'paper', 'metal', 'glass', 'tobacco', 'food', 'sanitary', 'other', 'unknown'] &&
+        (!('subCategory' in data) || (data.subCategory is string && data.subCategory.size() <= 80)) &&
+        (!('count' in data) || data.count == null || (data.count is number && data.count >= 0 && data.count <= 10000)) &&
+        data.quantityLevel in ['low', 'medium', 'high', 'massive'] &&
+        (!('shotScale' in data) || data.shotScale in ['closeup', 'medium', 'wide']) &&
+        data.countType in ['measured', 'estimated', 'visual'] &&
+        data.condition in ['scattered', 'concentrated', 'piled'] &&
+        data.environment in ['school', 'road', 'park', 'residential', 'commercial', 'river', 'waterway', 'other'] &&
+        (!('spotType' in data) || data.spotType in ['drain', 'grass', 'roadside', 'fence', 'bench', 'vending_bin', 'riverbank', 'open_ground', 'dead_corner', 'parking_stop', 'other_spot']) &&
+        isValidId(data.areaId) &&
+        (!('comment' in data) || (data.comment is string && data.comment.size() <= 500)) &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 600)) &&
+        (!('photoHash' in data) || (data.photoHash is string && data.photoHash.size() == 64 && data.photoHash.matches('^[a-f0-9]{64}$'))) &&
+        data.observedAt is string && data.observedAt.size() >= 10 && data.observedAt.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.status in ['published', 'verified', 'flagged', 'archived'] &&
+        data.revisionCount is int && data.revisionCount >= 0 && data.revisionCount <= 1000 &&
+        (!('hasTrashBin' in data) || data.hasTrashBin is bool) &&
+        (!('nearDrain' in data) || data.nearDrain is bool) &&
+        (!('hasShrubs' in data) || data.hasShrubs is bool) &&
+        (!('hasFence' in data) || data.hasFence is bool) &&
+        (!('footTraffic' in data) || data.footTraffic in ['low', 'medium', 'high']) &&
+        (!('cleanupState' in data) || data.cleanupState in ['before_cleanup', 'after_cleanup', 'routine']);
+    }
+
+    // Validation Blueprint: Survey Area
+    function isValidSurveyArea(data) {
+      return data.keys().hasAll(['name', 'description', 'centerLat', 'centerLng', 'radiusMeters', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['name', 'description', 'centerLat', 'centerLng', 'radiusMeters', 'createdBy', 'createdAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.centerLat is number && data.centerLat >= -90 && data.centerLat <= 90 &&
+        data.centerLng is number && data.centerLng >= -180 && data.centerLng <= 180 &&
+        data.radiusMeters is number && data.radiusMeters >= 50 && data.radiusMeters <= 50000 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: Survey Session
+    function isValidSurveySession(data) {
+      return data.keys().hasAll(['userId', 'anonymousReporterId', 'areaId', 'startedAt', 'endedAt', 'durationMinutes', 'surveyMethod', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'anonymousReporterId', 'areaId', 'startedAt', 'endedAt', 'durationMinutes', 'surveyMethod', 'notes', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.anonymousReporterId is string && data.anonymousReporterId.size() >= 4 && data.anonymousReporterId.size() <= 32 && data.anonymousReporterId.matches('^[A-Z0-9\\-]+$') &&
+        isValidId(data.areaId) &&
+        data.startedAt is string && data.startedAt.size() >= 10 && data.startedAt.size() <= 40 &&
+        data.endedAt is string && data.endedAt.size() >= 10 && data.endedAt.size() <= 40 &&
+        data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 1440 &&
+        data.surveyMethod in ['walking', 'fixed_point', 'cleanup_audit'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: Collaborative Team Survey Summary
+    function isValidTeamSurvey(data) {
+      return data.keys().hasAll([
+          'roomCode', 'name', 'hostUserId', 'hostDisplayName', 'divisionMode',
+          'memberCount', 'totalSegments', 'visitedSegments', 'totalLengthMeters',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomCode', 'name', 'hostUserId', 'hostDisplayName', 'divisionMode',
+          'memberCount', 'totalSegments', 'visitedSegments', 'totalLengthMeters',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]{6}$') &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        isValidId(data.hostUserId) &&
+        data.hostDisplayName is string && data.hostDisplayName.size() >= 1 && data.hostDisplayName.size() <= 60 &&
+        data.divisionMode in ['auto_split', 'free_claim'] &&
+        data.memberCount is int && data.memberCount >= 1 && data.memberCount <= 20 &&
+        data.totalSegments is int && data.totalSegments >= 1 && data.totalSegments <= 90 &&
+        data.visitedSegments is int && data.visitedSegments >= 0 && data.visitedSegments <= data.totalSegments &&
+        data.totalLengthMeters is number && data.totalLengthMeters >= 10 && data.totalLengthMeters <= 50000 &&
+        data.status in ['active', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Admins registry
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // Public participant profiles (strictly no PII)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (incoming().role == 'participant' || isAdmin());
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().anonymousId == existing().anonymousId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role']))
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          (isOwner(userId) || isAdmin()) &&
+          isValidPrivateAccount(incoming()) &&
+          incoming().updatedAt == request.time;
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    // Shared Litter Survey Reports
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (
+        existing().status in ['published', 'verified'] ||
+        existing().userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.status in ['published', 'verified'] ||
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(reportId) &&
+        isValidReport(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'published' &&
+        incoming().revisionCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(reportId) &&
+        isValidReport(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().anonymousReporterId == existing().anonymousReporterId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().userId == request.auth.uid &&
+            existing().status != 'archived' &&
+            incoming().status == existing().status &&
+            incoming().revisionCount == existing().revisionCount + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'latitude', 'longitude', 'category', 'subCategory', 'count',
+              'quantityLevel', 'shotScale', 'countType', 'condition', 'environment',
+              'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt', 'updatedAt',
+              'revisionCount', 'hasTrashBin', 'nearDrain', 'hasShrubs',
+              'hasFence', 'footTraffic', 'cleanupState'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'latitude', 'longitude', 'category', 'subCategory', 'count',
+              'quantityLevel', 'shotScale', 'countType', 'condition', 'environment',
+              'spotType', 'areaId', 'comment', 'imageUrl', 'photoHash', 'observedAt', 'updatedAt',
+              'status', 'revisionCount', 'hasTrashBin', 'nearDrain',
+              'hasShrubs', 'hasFence', 'footTraffic', 'cleanupState'
+            ])
+          )
+        );
+      allow delete: if isValidId(reportId) && (
+        isAdmin() ||
+        (isVerified() && existing().userId == request.auth.uid && existing().status == 'published')
+      );
+    }
+
+    // Survey Areas
+    match /surveyAreas/{areaId} {
+      allow get: if isSignedIn() && isValidId(areaId);
+      allow list: if isSignedIn() && resource.data.radiusMeters > 0;
+      allow create: if isAdmin() &&
+        isValidId(areaId) &&
+        isValidSurveyArea(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(areaId) &&
+        isValidSurveyArea(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'centerLat', 'centerLng', 'radiusMeters']);
+      allow delete: if isAdmin() && isValidId(areaId);
+    }
+
+    // Survey Sessions
+    match /surveySessions/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(sessionId) &&
+        isValidSurveySession(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(sessionId) &&
+        isValidSurveySession(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().anonymousReporterId == existing().anonymousReporterId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['endedAt', 'durationMinutes', 'notes'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['areaId', 'startedAt', 'endedAt', 'durationMinutes', 'surveyMethod', 'notes']))
+        );
+      allow delete: if isAdmin() && isValidId(sessionId);
+    }
+
+    // Collaborative Multi-User Team Surveys
+    match /teamSurveys/{roomCode} {
+      allow get: if isSignedIn() && isValidId(roomCode) && (
+        existing().status == 'active' ||
+        existing().hostUserId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.hostUserId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(roomCode) &&
+        isValidTeamSurvey(incoming()) &&
+        incoming().roomCode == roomCode &&
+        incoming().hostUserId == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(roomCode) &&
+        isValidTeamSurvey(incoming()) &&
+        incoming().roomCode == existing().roomCode &&
+        incoming().hostUserId == existing().hostUserId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().status == 'active' &&
+            existing().hostUserId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'divisionMode', 'memberCount', 'visitedSegments', 'status', 'updatedAt'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'divisionMode', 'memberCount', 'visitedSegments', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(roomCode);
+    }
+  }
+}

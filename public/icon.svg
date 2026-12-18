@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ごみログ">
+  <defs>
+    <linearGradient id="mt-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D9488" />
+      <stop offset="100%" stop-color="#0F5F5A" />
+    </linearGradient>
+    <linearGradient id="mt-wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#99F6E4" stop-opacity="0.3" />
+      <stop offset="50%" stop-color="#CCFBF1" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#99F6E4" stop-opacity="0.3" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#mt-bg)" />
+  <!-- Subtle concentric trace rings -->
+  <ellipse cx="256" cy="366" rx="126" ry="30" fill="none" stroke="url(#mt-wave)" stroke-width="14" stroke-linecap="round" />
+  <ellipse cx="256" cy="366" rx="68" ry="15" fill="none" stroke="#99F6E4" stroke-opacity="0.7" stroke-width="10" />
+  <!-- Clean geometric map pin -->
+  <path
+    d="M256 96C187.5 96 132 151.5 132 220C132 299.5 235.6 376.4 248.8 386.1C253.1 389.2 258.9 389.2 263.2 386.1C276.4 376.4 380 299.5 380 220C380 151.5 324.5 96 256 96Z"
+    fill="#FFFFFF"
+  />
+  <!-- Inner leaf / water-drop counterform inside pin -->
+  <path
+    d="M256 154C224 154 202 179.5 202 213.5C202 246.5 226.2 272 256 272C285.8 272 310 246.5 310 213.5C310 179.5 288 154 256 154Z"
+    fill="#0F766E"
+  />
+  <path
+    d="M256 178C268 196 282 211 282 226C282 240.4 270.4 252 256 252C241.6 252 230 240.4 230 226C230 211 244 196 256 178Z"
+    fill="#CCFBF1"
+  />
+</svg>

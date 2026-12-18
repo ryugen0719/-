@@ -1,0 +1,6 @@
+{
+  "name": "LitterMap（リターマップ）",
+  "description": "地域に存在するゴミの位置・種類・量・周辺環境を複数人で記録・共有し、分布や蓄積傾向を可視化・分析する地域ゴミ分布調査Webアプリ。",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

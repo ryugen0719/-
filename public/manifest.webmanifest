@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "ごみログ — 地域ゴミ調査マップ",
+  "short_name": "ごみログ",
+  "description": "ゴミの写真をまとめて撮るだけでAIが種類・場所・回収規模を自動分析し、道なり調査ナビで地域の分布と偏りを可視化するアプリ。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#0F766E",
+  "background_color": "#F8FAFC",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

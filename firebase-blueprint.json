@@ -1,0 +1,196 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public non-PII participant profile for survey attribution.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "anonymousId": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "role": { "type": "string", "enum": ["participant", "admin"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "anonymousId", "role", "createdAt"]
+    },
+    "UserPrivateAccount": {
+      "title": "UserPrivateAccount",
+      "description": "Private PII document isolated from public participant profiles.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "updatedAt"]
+    },
+    "LitterReport": {
+      "title": "LitterReport",
+      "description": "Field survey record of litter location, category, quantity, and surrounding environment.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "anonymousReporterId": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "reporterDisplayName": { "type": "string", "maxLength": 60 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "category": {
+          "type": "string",
+          "enum": ["pet_bottle", "plastic", "plastic_fragment", "paper", "metal", "glass", "tobacco", "food", "sanitary", "other", "unknown"]
+        },
+        "subCategory": { "type": "string", "maxLength": 80 },
+        "count": { "type": "number" },
+        "quantityLevel": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "massive"]
+        },
+        "shotScale": {
+          "type": "string",
+          "enum": ["closeup", "medium", "wide"]
+        },
+        "countType": {
+          "type": "string",
+          "enum": ["measured", "estimated", "visual"]
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["scattered", "concentrated", "piled"]
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["school", "road", "park", "residential", "commercial", "river", "waterway", "other"]
+        },
+        "spotType": {
+          "type": "string",
+          "enum": ["drain", "grass", "roadside", "fence", "bench", "vending_bin", "riverbank", "open_ground", "dead_corner", "parking_stop", "other_spot"]
+        },
+        "areaId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "comment": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 600 },
+        "photoHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "observedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "status": {
+          "type": "string",
+          "enum": ["published", "verified", "flagged", "archived"]
+        },
+        "revisionCount": { "type": "number" },
+        "hasTrashBin": { "type": "boolean" },
+        "nearDrain": { "type": "boolean" },
+        "hasShrubs": { "type": "boolean" },
+        "hasFence": { "type": "boolean" },
+        "footTraffic": { "type": "string", "enum": ["low", "medium", "high"] },
+        "cleanupState": { "type": "string", "enum": ["before_cleanup", "after_cleanup", "routine"] }
+      },
+      "required": [
+        "userId",
+        "anonymousReporterId",
+        "reporterDisplayName",
+        "latitude",
+        "longitude",
+        "category",
+        "quantityLevel",
+        "countType",
+        "condition",
+        "environment",
+        "areaId",
+        "observedAt",
+        "createdAt",
+        "updatedAt",
+        "status",
+        "revisionCount"
+      ]
+    },
+    "SurveyArea": {
+      "title": "SurveyArea",
+      "description": "Defined regional survey zone for comparing litter density and survey effort.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "centerLat": { "type": "number" },
+        "centerLng": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "centerLat", "centerLng", "radiusMeters", "createdBy", "createdAt"]
+    },
+    "SurveySession": {
+      "title": "SurveySession",
+      "description": "Log of a survey session to normalize litter counts against survey effort and time.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "anonymousReporterId": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "areaId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "startedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "endedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "durationMinutes": { "type": "number" },
+        "surveyMethod": { "type": "string", "enum": ["walking", "fixed_point", "cleanup_audit"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "anonymousReporterId", "areaId", "startedAt", "endedAt", "durationMinutes", "surveyMethod", "createdAt"]
+    },
+    "TeamSurvey": {
+      "title": "TeamSurvey",
+      "description": "Metadata record of a collaborative multi-user survey room for history and team summary.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "hostUserId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostDisplayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "divisionMode": { "type": "string", "enum": ["auto_split", "free_claim"] },
+        "memberCount": { "type": "number" },
+        "totalSegments": { "type": "number" },
+        "visitedSegments": { "type": "number" },
+        "totalLengthMeters": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roomCode",
+        "name",
+        "hostUserId",
+        "hostDisplayName",
+        "divisionMode",
+        "memberCount",
+        "totalSegments",
+        "visitedSegments",
+        "totalLengthMeters",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public participant display metadata (no PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateAccount" },
+      "description": "Isolated private PII document restricted to owner and admin."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/LitterReport" },
+      "description": "Shared regional litter survey reports."
+    },
+    "/surveyAreas/{areaId}": {
+      "schema": { "$ref": "#/entities/SurveyArea" },
+      "description": "Admin-managed regional survey zones."
+    },
+    "/surveySessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/SurveySession" },
+      "description": "Participant survey effort logs for normalizing density."
+    },
+    "/teamSurveys/{roomCode}": {
+      "schema": { "$ref": "#/entities/TeamSurvey" },
+      "description": "Collaborative multi-user survey room summary records."
+    }
+  }
+}

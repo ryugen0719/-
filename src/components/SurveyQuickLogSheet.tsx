@@ -325,7 +325,7 @@ export function SurveyQuickLogSheet({
             <p className="text-[11px] text-slate-500 truncate tabular-nums mt-0.5 flex items-center gap-1">
               <MapPin className="w-3 h-3 text-teal-700 shrink-0" />
               {linkedSegment
-                ? `#${linkedSegment.orderIndex} ${linkedSegment.name} に自動紐づけ`
+                ? `${linkedSegment.name} に自動紐づけ`
                 : `${location.lat.toFixed(5)}, ${location.lng.toFixed(5)}`}
             </p>
           </div>

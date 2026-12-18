@@ -2,10 +2,9 @@ import { useMemo } from 'react';
 import {
   ArrowRight,
   BarChart3,
+  Footprints,
   MapPin,
   PlusCircle,
-  Route,
-  Users,
   Waves,
 } from 'lucide-react';
 import {
@@ -20,7 +19,7 @@ import {
   type SurveySession,
 } from '../types/litter';
 import { computeAnalyticsSummary } from '../utils/litterAnalytics';
-import type { TeamSurveyRoom } from '../utils/teamSurvey';
+import { formatWalkDistance, type WalkedTrack } from '../utils/walkedTracks';
 import { CategoryIcon, MicroSpotIcon } from './CategoryIcon';
 import { ReportImage } from './ReportImage';
 
@@ -28,7 +27,7 @@ interface HomeViewProps {
   reports: LitterReport[];
   areas: SurveyArea[];
   sessions: SurveySession[];
-  activeTeamRoom?: TeamSurveyRoom | null;
+  walkedTracks?: WalkedTrack[];
   onNavigate: (tab: NavTab) => void;
   onStartSurvey: () => void;
   onSelectReport: (report: LitterReport) => void;
@@ -40,7 +39,7 @@ export function HomeView({
   reports,
   areas,
   sessions,
-  activeTeamRoom,
+  walkedTracks = [],
   onNavigate,
   onStartSurvey,
   onSelectReport,
@@ -50,6 +49,11 @@ export function HomeView({
   const summary = useMemo(
     () => computeAnalyticsSummary(reports, areas, sessions),
     [reports, areas, sessions],
+  );
+
+  const totalWalkedMeters = useMemo(
+    () => walkedTracks.reduce((sum, t) => sum + (t.distanceMeters || 0), 0),
+    [walkedTracks],
   );
 
   const recentReports = useMemo(
@@ -74,7 +78,7 @@ export function HomeView({
               地域のゴミ調査と分布の全体概要
             </h1>
             <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-              道なり案内と複数人分担で抜け漏れなく街を調査し、写真AI分析で種類・場所・回収規模を記録。蓄積傾向や水辺への流出リスクを一目で把握できます。
+              歩いた道に印を残しながら、見つけたゴミを写真AI分析で種類・場所・回収規模ごとに記録。ゴミがなく写真を撮らなかった区間も含めて、調査済みの道と蓄積傾向を一目で把握できます。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -83,17 +87,8 @@ export function HomeView({
               onClick={onStartSurvey}
               className="inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap"
             >
-              {activeTeamRoom ? (
-                <>
-                  <Users className="w-4 h-4 shrink-0" />
-                  チーム調査へ戻る（{activeTeamRoom.members.length}名）
-                </>
-              ) : (
-                <>
-                  <Route className="w-4 h-4 shrink-0" />
-                  調査をはじめる
-                </>
-              )}
+              <Footprints className="w-4 h-4 shrink-0" />
+              通った道を記録する
             </button>
             <button
               type="button"
@@ -123,13 +118,12 @@ export function HomeView({
             </div>
           </div>
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70">
-            <div className="text-xs font-medium text-slate-500">調査参加者・エリア</div>
+            <div className="text-xs font-medium text-slate-500">調査した道（累計）</div>
             <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
-              {summary.participantCount}
-              <span className="text-xs font-medium text-slate-500 ml-1">名</span>
+              {formatWalkDistance(totalWalkedMeters)}
               <span className="text-xs font-normal text-slate-400 mx-1.5">/</span>
-              <span className="text-base font-bold text-slate-800">{areas.length}</span>
-              <span className="text-xs font-medium text-slate-500 ml-0.5">エリア</span>
+              <span className="text-base font-bold text-slate-800">{walkedTracks.length}</span>
+              <span className="text-xs font-medium text-slate-500 ml-0.5">件</span>
             </div>
           </div>
           <div className="p-3.5 rounded-xl bg-teal-50/70 border border-teal-200/70">
@@ -323,8 +317,8 @@ export function HomeView({
               onClick={onStartSurvey}
               className="self-start sm:self-auto inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap shrink-0"
             >
-              <Route className="w-4 h-4 shrink-0" />
-              調査をはじめる
+              <Footprints className="w-4 h-4 shrink-0" />
+              通った道を記録する
             </button>
           </div>
         ) : (

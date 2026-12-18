@@ -204,6 +204,40 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: Walked Survey Track
+    function isValidWalkedTrack(data) {
+      return data.keys().hasAll([
+          'userId', 'recorderDisplayName', 'title', 'startedAt', 'endedAt',
+          'durationMinutes', 'distanceMeters', 'recordMode', 'visibility',
+          'points', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'recorderDisplayName', 'title', 'startedAt', 'endedAt',
+          'durationMinutes', 'distanceMeters', 'recordMode', 'visibility',
+          'points', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.recorderDisplayName is string && data.recorderDisplayName.size() >= 1 && data.recorderDisplayName.size() <= 60 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        data.startedAt is string && data.startedAt.size() >= 10 && data.startedAt.size() <= 40 &&
+        data.endedAt is string && data.endedAt.size() >= 10 && data.endedAt.size() <= 40 &&
+        data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 1440 &&
+        data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 200000 &&
+        data.recordMode in ['gps', 'manual', 'mixed'] &&
+        data.visibility in ['shared', 'private'] &&
+        data.points is list && data.points.size() >= 2 && data.points.size() <= 800 &&
+        data.points[0] is map &&
+        data.points[0].keys().hasAll(['lat', 'lng', 'stroke', 'src']) &&
+        data.points[0].keys().hasOnly(['lat', 'lng', 'stroke', 'src']) &&
+        data.points[0].lat is number && data.points[0].lat >= -90 && data.points[0].lat <= 90 &&
+        data.points[0].lng is number && data.points[0].lng >= -180 && data.points[0].lng <= 180 &&
+        data.points[0].stroke is int && data.points[0].stroke >= 0 && data.points[0].stroke <= 200 &&
+        data.points[0].src in ['g', 'm'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // Admins registry
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
@@ -429,6 +463,52 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(recordId) && (
+        isAdmin() ||
+        (isVerified() && existing().userId == request.auth.uid)
+      );
+    }
+
+    // Shared & Personal Walked Survey Tracks
+    match /walkedTracks/{trackId} {
+      allow get: if isSignedIn() && isValidId(trackId) && (
+        existing().visibility == 'shared' ||
+        existing().userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.visibility == 'shared' ||
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(trackId) &&
+        isValidWalkedTrack(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(trackId) &&
+        isValidWalkedTrack(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'notes', 'visibility', 'points', 'distanceMeters',
+              'recordMode', 'endedAt', 'durationMinutes', 'updatedAt'
+            ])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'notes', 'visibility', 'points', 'distanceMeters',
+              'recordMode', 'endedAt', 'durationMinutes', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(trackId) && (
         isAdmin() ||
         (isVerified() && existing().userId == request.auth.uid)
       );

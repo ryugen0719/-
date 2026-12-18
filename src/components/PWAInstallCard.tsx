@@ -80,7 +80,7 @@ export function PWAInstallCard() {
               ホーム画面に追加してアプリのように使う
             </h2>
             <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              野外調査時にアプリアイコンからワンタップで起動し、全画面で道なりナビと写真撮影を行えます。
+              野外調査時にアプリアイコンからワンタップで起動し、全画面でマップ塗り絵調査と写真撮影を行えます。
             </p>
           </div>
         </div>

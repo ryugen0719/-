@@ -1,9 +1,10 @@
 import type { CleanReasonTagId, LitterReport } from '../types/litter.ts';
-import type {
-  LatLngPoint,
-  RoadSegment,
-  SegmentSkipReason,
-  SurveyCoveragePlan,
+import {
+  mergeCoveragePlanExpansion,
+  type LatLngPoint,
+  type RoadSegment,
+  type SegmentSkipReason,
+  type SurveyCoveragePlan,
 } from './surveyCoveragePlanner.ts';
 
 export type TeamDivisionMode = 'auto_split' | 'free_claim';
@@ -108,6 +109,11 @@ export type TeamSegmentAction =
       type: 'mark_near_point';
       segmentIds: string[];
       memberId: string;
+      nowIso?: string;
+    }
+  | {
+      type: 'expand_segments';
+      incomingPlan: SurveyCoveragePlan;
       nowIso?: string;
     };
 
@@ -254,6 +260,27 @@ export function applyTeamSegmentAction(
     return {
       ...room,
       divisionMode: 'auto_split',
+      segmentStates: nextStates,
+      updatedAt: nowIso,
+    };
+  }
+
+  if (action.type === 'expand_segments') {
+    const merged = mergeCoveragePlanExpansion(room.plan, action.incomingPlan);
+    if (merged.addedCount === 0) return room;
+    const nextStates: Record<string, TeamSegmentState> = { ...room.segmentStates };
+    for (const seg of merged.plan.segments) {
+      if (!nextStates[seg.id]) {
+        nextStates[seg.id] = {
+          segmentId: seg.id,
+          visited: false,
+          skipped: false,
+        };
+      }
+    }
+    return {
+      ...room,
+      plan: mergeTeamPlanWithSegmentStates(merged.plan, nextStates),
       segmentStates: nextStates,
       updatedAt: nowIso,
     };

@@ -35,6 +35,12 @@ import type {
   UserProfile,
 } from '../types/litter';
 import type { InquirySummaryDraft, SavedSurveyRecord } from '../utils/surveyInquiryReport';
+import {
+  flattenStrokesForFirestore,
+  hydrateStrokesFromFirestore,
+  type SerializedWalkedPoint,
+  type WalkedTrack,
+} from '../utils/walkedTracks';
 import { generateAnonymousId } from '../utils/litterAnalytics';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -814,6 +820,183 @@ export async function deleteCloudSurveyRecord(recordId: string): Promise<void> {
   const path = `surveyRecords/${recordId}`;
   try {
     await deleteDoc(doc(db, 'surveyRecords', recordId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function parseWalkedTrackDoc(id: string, data: Record<string, unknown>): WalkedTrack | null {
+  const rawPoints = Array.isArray(data.points)
+    ? (data.points as Partial<SerializedWalkedPoint>[])
+    : [];
+  const strokes = hydrateStrokesFromFirestore(rawPoints);
+  if (strokes.length === 0) return null;
+
+  return {
+    id,
+    userId: String(data.userId ?? ''),
+    recorderDisplayName: String(data.recorderDisplayName ?? '調査員'),
+    title: String(data.title ?? '歩いた記録'),
+    startedAt: toIsoString(data.startedAt),
+    endedAt: toIsoString(data.endedAt),
+    durationMinutes: Math.max(0, Math.round(Number(data.durationMinutes) || 0)),
+    distanceMeters: Math.max(0, Math.round(Number(data.distanceMeters) || 0)),
+    recordMode:
+      data.recordMode === 'manual' || data.recordMode === 'mixed' ? data.recordMode : 'gps',
+    visibility: data.visibility === 'private' ? 'private' : 'shared',
+    strokes,
+    notes: typeof data.notes === 'string' && data.notes.trim() ? data.notes : undefined,
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+    source: 'cloud',
+  };
+}
+
+export function subscribeWalkedTracks(
+  uid: string,
+  isAdmin: boolean,
+  onData: (tracks: WalkedTrack[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = 'walkedTracks';
+  let sharedItems: WalkedTrack[] = [];
+  let ownItems: WalkedTrack[] = [];
+
+  const emitMerged = () => {
+    const byId = new Map<string, WalkedTrack>();
+    for (const t of sharedItems) byId.set(t.id, t);
+    for (const t of ownItems) byId.set(t.id, t);
+    const merged = Array.from(byId.values()).sort((a, b) =>
+      b.startedAt.localeCompare(a.startedAt),
+    );
+    onData(merged);
+  };
+
+  if (isAdmin) {
+    const qAll = query(collection(db, path), limit(180));
+    return onSnapshot(
+      qAll,
+      (snap) => {
+        sharedItems = snap.docs
+          .map((d) => parseWalkedTrackDoc(d.id, d.data() as Record<string, unknown>))
+          .filter((item): item is WalkedTrack => item !== null);
+        emitMerged();
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, path);
+        } catch (wrapped) {
+          if (onError && wrapped instanceof Error) onError(wrapped);
+        }
+      },
+    );
+  }
+
+  const qShared = query(collection(db, path), where('visibility', '==', 'shared'), limit(120));
+  const qOwn = query(collection(db, path), where('userId', '==', uid), limit(80));
+
+  const unsubShared = onSnapshot(
+    qShared,
+    (snap) => {
+      sharedItems = snap.docs
+        .map((d) => parseWalkedTrackDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is WalkedTrack => item !== null);
+      emitMerged();
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+  );
+
+  const unsubOwn = onSnapshot(
+    qOwn,
+    (snap) => {
+      ownItems = snap.docs
+        .map((d) => parseWalkedTrackDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is WalkedTrack => item !== null);
+      emitMerged();
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+  );
+
+  return () => {
+    unsubShared();
+    unsubOwn();
+  };
+}
+
+export async function createCloudWalkedTrack(uid: string, track: WalkedTrack): Promise<void> {
+  const safeId = sanitizeSafeId(track.id, 128) ?? `track-${Date.now()}`;
+  const path = `walkedTracks/${safeId}`;
+  const points = flattenStrokesForFirestore(track.strokes);
+  if (points.length < 2) return;
+
+  try {
+    const payload: Record<string, unknown> = {
+      userId: uid,
+      recorderDisplayName: (track.recorderDisplayName.trim() || '調査員').slice(0, 60),
+      title: (track.title.trim() || '調査ルート').slice(0, 80),
+      startedAt: track.startedAt.slice(0, 40),
+      endedAt: track.endedAt.slice(0, 40),
+      durationMinutes: Math.max(0, Math.min(1440, Math.round(track.durationMinutes || 0))),
+      distanceMeters: Math.max(0, Math.min(200000, Math.round(track.distanceMeters || 0))),
+      recordMode: track.recordMode,
+      visibility: track.visibility === 'private' ? 'private' : 'shared',
+      points,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (track.notes && track.notes.trim()) {
+      payload.notes = track.notes.trim().slice(0, 300);
+    }
+    await setDoc(doc(db, 'walkedTracks', safeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudWalkedTrack(
+  trackId: string,
+  updates: {
+    title?: string;
+    notes?: string;
+    visibility?: 'shared' | 'private';
+  },
+): Promise<void> {
+  const path = `walkedTracks/${trackId}`;
+  try {
+    const payload: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof updates.title === 'string') {
+      payload.title = (updates.title.trim() || '調査ルート').slice(0, 80);
+    }
+    if (typeof updates.notes === 'string') {
+      payload.notes = updates.notes.trim().slice(0, 300);
+    }
+    if (updates.visibility === 'shared' || updates.visibility === 'private') {
+      payload.visibility = updates.visibility;
+    }
+    await updateDoc(doc(db, 'walkedTracks', trackId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudWalkedTrack(trackId: string): Promise<void> {
+  const path = `walkedTracks/${trackId}`;
+  try {
+    await deleteDoc(doc(db, 'walkedTracks', trackId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

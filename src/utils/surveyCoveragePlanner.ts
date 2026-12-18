@@ -663,7 +663,7 @@ export function buildCoveragePlanFromOverpass(params: {
   if (segments.length === 0) {
     segments = buildFallbackGridSegments(params.boundary);
     source = 'grid_fallback';
-    sourceNote = '範囲内に歩道・道路データが見つからなかったため、エリア網羅ルートを自動生成しました。';
+    sourceNote = '範囲内に歩道・道路データが見つからなかったため、エリア網羅ラインを自動生成しました。';
   }
 
   if (segments.length > 85) {
@@ -681,8 +681,8 @@ export function buildCoveragePlanFromOverpass(params: {
     name:
       params.name?.trim() ||
       (params.boundary.mode === 'radius'
-        ? `半径${Math.round(params.boundary.radiusMeters)}m 巡回調査`
-        : '指定範囲の道なり調査'),
+        ? `半径${Math.round(params.boundary.radiusMeters)}m 塗り絵調査`
+        : '指定範囲の塗り絵調査'),
     boundary: params.boundary,
     source,
     sourceNote,
@@ -883,11 +883,11 @@ export function appendGpsTrailPoint(
     }
 
     // Completion condition:
-    // - Segment >= 32m: at least 2 distinct checkpoints passed (e.g. start+mid or mid+end)
-    // - Short segment < 32m: midpoint passed directly within tighter 16m radius, or >= 2 checkpoints
-    const hitMidTight = haversineMeters(sample, seg.midpoint) <= 16;
+    // - Segment >= 35m: at least 2 distinct checkpoints passed (e.g. start+mid or mid+end)
+    // - Short segment < 35m: midpoint passed directly within 18m radius, or >= 2 checkpoints
+    const hitMidTight = haversineMeters(sample, seg.midpoint) <= 18;
     const completed =
-      existing.size >= 2 || (seg.lengthMeters < 32 && hitMidTight);
+      existing.size >= 2 || (seg.lengthMeters < 35 && hitMidTight);
 
     if (completed) {
       newlyVisitedIds.push(seg.id);
@@ -933,6 +933,29 @@ export function findClosestSegmentForPoint(
     }
   }
   return best;
+}
+
+/**
+ * Finds the nearest uncolored (unvisited and non-skipped) road segment to an anchor point,
+ * allowing investigators to paint remaining streets in any order without forced route sequence.
+ */
+export function findNearestUnvisitedSegment(
+  plan: SurveyCoveragePlan,
+  anchor: LatLngPoint,
+  options?: { filter?: (seg: RoadSegment) => boolean },
+): { segment: RoadSegment; distanceMeters: number } | null {
+  let best: RoadSegment | null = null;
+  let bestDist = Infinity;
+  for (const seg of plan.segments) {
+    if (seg.visited || seg.skipped) continue;
+    if (options?.filter && !options.filter(seg)) continue;
+    const d = pointToPolylineDistanceMeters(anchor, seg.points);
+    if (d < bestDist) {
+      bestDist = d;
+      best = seg;
+    }
+  }
+  return best ? { segment: best, distanceMeters: Math.round(bestDist) } : null;
 }
 
 /**
@@ -1145,5 +1168,182 @@ export function computeDistributionBias(
     topHotspots,
     cleanHighlights,
     nextUnvisited,
+  };
+}
+
+export interface SegmentsBoundsSummary {
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+  center: LatLngPoint;
+  approxRadiusMeters: number;
+}
+
+/**
+ * Computes the bounding box, geographic center, and enclosing radius of all loaded road segments.
+ */
+export function computeSegmentsBounds(
+  segments: readonly RoadSegment[],
+): SegmentsBoundsSummary | null {
+  if (segments.length === 0) return null;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+
+  for (const seg of segments) {
+    const pts = seg.points.length > 0 ? seg.points : [seg.midpoint];
+    for (const p of pts) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lng < minLng) minLng = p.lng;
+      if (p.lng > maxLng) maxLng = p.lng;
+    }
+  }
+
+  if (!Number.isFinite(minLat) || !Number.isFinite(minLng)) return null;
+
+  const center: LatLngPoint = {
+    lat: Number(((minLat + maxLat) / 2).toFixed(6)),
+    lng: Number(((minLng + maxLng) / 2).toFixed(6)),
+  };
+
+  let maxDist = 0;
+  for (const seg of segments) {
+    const pts = seg.points.length > 0 ? seg.points : [seg.midpoint];
+    for (const p of pts) {
+      const d = haversineMeters(center, p);
+      if (d > maxDist) maxDist = d;
+    }
+  }
+
+  return {
+    minLat,
+    maxLat,
+    minLng,
+    maxLng,
+    center,
+    approxRadiusMeters: Math.max(80, Math.round(maxDist)),
+  };
+}
+
+/**
+ * Returns the shortest distance (in meters) from a map point to any loaded road segment.
+ */
+export function distanceToLoadedSegmentsMeters(
+  point: LatLngPoint,
+  segments: readonly RoadSegment[],
+): number {
+  if (segments.length === 0) return Infinity;
+  let best = Infinity;
+  for (const seg of segments) {
+    const midDist = haversineMeters(point, seg.midpoint);
+    if (midDist < best) best = midDist;
+    if (seg.points.length > 0) {
+      const firstDist = haversineMeters(point, seg.points[0]);
+      if (firstDist < best) best = firstDist;
+      const lastDist = haversineMeters(point, seg.points[seg.points.length - 1]);
+      if (lastDist < best) best = lastDist;
+    }
+  }
+  return best;
+}
+
+function areSegmentsSpatialDuplicates(a: RoadSegment, b: RoadSegment): boolean {
+  if (a.id === b.id) return true;
+  const midDist = haversineMeters(a.midpoint, b.midpoint);
+  if (midDist > 16) return false;
+
+  const minLen = Math.max(10, Math.min(a.lengthMeters, b.lengthMeters));
+  const lenDiff = Math.abs(a.lengthMeters - b.lengthMeters);
+  if (midDist <= 10 && lenDiff <= Math.max(18, minLen * 0.45)) {
+    return true;
+  }
+
+  if (a.points.length >= 2 && b.points.length >= 2) {
+    const aStart = a.points[0];
+    const aEnd = a.points[a.points.length - 1];
+    const bStart = b.points[0];
+    const bEnd = b.points[b.points.length - 1];
+    const sameDir = haversineMeters(aStart, bStart) <= 14 && haversineMeters(aEnd, bEnd) <= 14;
+    const revDir = haversineMeters(aStart, bEnd) <= 14 && haversineMeters(aEnd, bStart) <= 14;
+    if (sameDir || revDir) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Seamlessly expands an existing coloring-book survey plan with newly fetched neighboring roads,
+ * deduplicating overlaps while preserving 100% of already-colored/skipped road progress.
+ */
+export function mergeCoveragePlanExpansion(
+  existing: SurveyCoveragePlan,
+  incoming: SurveyCoveragePlan,
+  options?: { maxSegments?: number },
+): { plan: SurveyCoveragePlan; addedCount: number; skippedDuplicates: number } {
+  const maxSegments = options?.maxSegments ?? 240;
+  const usedIds = new Set(existing.segments.map((s) => s.id));
+  const mergedSegments: RoadSegment[] = [...existing.segments];
+  let addedCount = 0;
+  let skippedDuplicates = 0;
+
+  for (const candidate of incoming.segments) {
+    if (mergedSegments.length >= maxSegments) break;
+    const isDup = mergedSegments.some((cur) => areSegmentsSpatialDuplicates(cur, candidate));
+    if (isDup) {
+      skippedDuplicates += 1;
+      continue;
+    }
+
+    let uniqueId = candidate.id;
+    let suffix = 1;
+    while (usedIds.has(uniqueId)) {
+      uniqueId = `${candidate.id}-x${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(uniqueId);
+
+    mergedSegments.push({
+      ...candidate,
+      id: uniqueId,
+      orderIndex: mergedSegments.length + 1,
+      visited: false,
+      visitedAt: undefined,
+      skipped: false,
+      skipReason: undefined,
+      skippedAt: undefined,
+    });
+    addedCount += 1;
+  }
+
+  if (addedCount === 0) {
+    return { plan: existing, addedCount: 0, skippedDuplicates };
+  }
+
+  const totalLengthMeters = mergedSegments.reduce((sum, s) => sum + s.lengthMeters, 0);
+  const bounds = computeSegmentsBounds(mergedSegments);
+  const nextBoundary: SurveyBoundary = bounds
+    ? {
+        mode: 'radius',
+        center: bounds.center,
+        radiusMeters: Math.min(2500, Math.max(120, bounds.approxRadiusMeters + 25)),
+      }
+    : existing.boundary;
+
+  return {
+    plan: {
+      ...existing,
+      boundary: nextBoundary,
+      source: existing.source === 'osm_roads' || incoming.source === 'osm_roads'
+        ? 'osm_roads'
+        : existing.source,
+      segments: mergedSegments,
+      totalLengthMeters,
+      estimatedWalkMinutes: Math.max(3, Math.round(totalLengthMeters / 50)),
+    },
+    addedCount,
+    skippedDuplicates,
   };
 }

@@ -135,7 +135,7 @@ function sanitizeSharedReport(raw: unknown): LitterReport | null {
 function validatePlanPayload(raw: unknown): SurveyCoveragePlan | null {
   if (!raw || typeof raw !== 'object') return null;
   const p = raw as Partial<SurveyCoveragePlan>;
-  if (!p.boundary || !Array.isArray(p.segments) || p.segments.length === 0 || p.segments.length > 90) {
+  if (!p.boundary || !Array.isArray(p.segments) || p.segments.length === 0 || p.segments.length > 260) {
     return null;
   }
   return {
@@ -432,6 +432,21 @@ export class TeamSurveyHub {
     if (!code) return { ok: false, error: '無効なルームコードです。' };
     const room = this.rooms.get(code);
     if (!room) return { ok: false, error: '調査ルームが見つかりません。' };
+
+    if (action.type === 'expand_segments') {
+      const sanitizedPlan = validatePlanPayload(action.incomingPlan);
+      if (!sanitizedPlan) {
+        return { ok: false, error: '追加する道路データが不正です。' };
+      }
+      const updated = applyTeamSegmentAction(room, {
+        ...action,
+        incomingPlan: sanitizedPlan,
+      });
+      this.rooms.set(code, updated);
+      this.broadcastRoom(updated);
+      this.schedulePersist();
+      return { ok: true, room: updated };
+    }
 
     const updated = applyTeamSegmentAction(room, action);
     this.rooms.set(code, updated);

@@ -241,3 +241,46 @@ test('applyTeamSegmentAction handles skip, unskip, and clean-reason completion c
   assert.equal(room.plan.segments[1].cleanNote, '町内会清掃直後できれい');
 });
 
+test('applyTeamSegmentAction expand_segments appends new streets without resetting team completions', () => {
+  const members = [makeMember('m1', '田中', true, 0), makeMember('m2', '佐藤', false, 1)];
+  let room = makeRoom([100, 100], members);
+  room = applyTeamSegmentAction(room, {
+    type: 'complete',
+    segmentId: 'seg-1',
+    memberId: 'm1',
+  });
+
+  const extraPlan = {
+    ...room.plan,
+    id: 'extra-plan',
+    segments: [
+      // Duplicate of seg-1
+      room.plan.segments[0],
+      // New far segment
+      {
+        id: 'seg-new-1',
+        name: '拡張先通り',
+        highway: 'residential',
+        points: [
+          { lat: 35.695, lng: 139.698 },
+          { lat: 35.695, lng: 139.699 },
+        ],
+        lengthMeters: 90,
+        midpoint: { lat: 35.695, lng: 139.6985 },
+        orderIndex: 1,
+        bearingLabel: '東',
+        visited: false,
+      },
+    ],
+  };
+
+  room = applyTeamSegmentAction(room, {
+    type: 'expand_segments',
+    incomingPlan: extraPlan,
+  });
+
+  assert.equal(room.plan.segments.length, 3);
+  assert.equal(room.segmentStates['seg-1'].visited, true);
+  assert.equal(room.segmentStates['seg-1'].visitedByMemberId, 'm1');
+  assert.equal(room.segmentStates['seg-new-1'].visited, false);
+});

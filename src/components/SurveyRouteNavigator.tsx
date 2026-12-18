@@ -7,13 +7,15 @@ import {
   Crosshair,
   FileText,
   Loader2,
+  LocateFixed,
+  Map as MapIcon,
   MapPin,
-  Navigation,
+  Maximize2,
+  Paintbrush,
   Pentagon,
+  Plus,
   PlusCircle,
-  RefreshCw,
   RotateCcw,
-  Route,
   Trash2,
   Undo2,
   Users,
@@ -35,14 +37,14 @@ import {
   type SurveyCoveragePlan,
 } from '../utils/surveyCoveragePlanner';
 import {
-  selectNextSegmentForMember,
   type TeamMemberStats,
   type TeamSurveyRoom,
 } from '../utils/teamSurvey';
 import { TeamSurveyPanel } from './TeamSurveyPanel';
 
 export type BoundaryDraftMode = 'radius' | 'polygon';
-export type NavigatorDisplayMode = 'route' | 'bias';
+export type NavigatorDisplayMode = 'coloring' | 'bias';
+type RoadListFilter = 'all' | 'unvisited' | 'visited';
 
 export interface SurveyRouteNavigatorProps {
   plan: SurveyCoveragePlan | null;
@@ -67,12 +69,18 @@ export interface SurveyRouteNavigatorProps {
   walkedMeters: number;
   elapsedMinutes: number;
   onToggleGpsTracking: () => void;
-  onReorderFromCurrent: () => void;
+  selectedSegment: RoadSegment | null;
+  nearestUnvisited: { segment: RoadSegment; distanceMeters: number } | null;
+  onSelectSegment: (segment: RoadSegment) => void;
+  onFocusNearestUnvisited: () => void;
   onToggleSegmentVisited: (segmentId: string) => void;
-  onCompleteNextSegment: (cleanInfo?: {
-    cleanReasonTag?: CleanReasonTagId;
-    cleanNote?: string;
-  }) => void;
+  onCompleteSegmentClean: (
+    segmentId: string,
+    cleanInfo?: {
+      cleanReasonTag?: CleanReasonTagId;
+      cleanNote?: string;
+    },
+  ) => void;
   onSkipSegment: (segmentId: string, reason: SegmentSkipReason) => void;
   onUnskipSegment: (segmentId: string) => void;
   onFocusSegment: (segment: RoadSegment) => void;
@@ -80,6 +88,11 @@ export interface SurveyRouteNavigatorProps {
   onQuickLogAt: (lat: number, lng: number, segment?: RoadSegment | null) => void;
   onFinishAndSummarize: () => void;
   onResetPlan: () => void;
+  onExpandOutward?: () => void;
+  onFitLoadedCanvas?: () => void;
+  onStartPolygonDraw?: () => void;
+  onReturnToNormalMap?: () => void;
+  expandingCanvas?: boolean;
   onClosePanel?: () => void;
   // Multi-user team survey props
   teamRoom: TeamSurveyRoom | null;
@@ -127,9 +140,12 @@ export function SurveyRouteNavigator({
   walkedMeters,
   elapsedMinutes,
   onToggleGpsTracking,
-  onReorderFromCurrent,
+  selectedSegment,
+  nearestUnvisited,
+  onSelectSegment,
+  onFocusNearestUnvisited,
   onToggleSegmentVisited,
-  onCompleteNextSegment,
+  onCompleteSegmentClean,
   onSkipSegment,
   onUnskipSegment,
   onFocusSegment,
@@ -137,6 +153,11 @@ export function SurveyRouteNavigator({
   onQuickLogAt,
   onFinishAndSummarize,
   onResetPlan,
+  onExpandOutward,
+  onFitLoadedCanvas,
+  onStartPolygonDraw,
+  onReturnToNormalMap,
+  expandingCanvas = false,
   onClosePanel,
   teamRoom,
   teamMemberId,
@@ -156,12 +177,14 @@ export function SurveyRouteNavigator({
 }: SurveyRouteNavigatorProps) {
   const [customName, setCustomName] = useState('');
   const [onlyMySegments, setOnlyMySegments] = useState(false);
+  const [listFilter, setListFilter] = useState<RoadListFilter>('all');
   const [setupTab, setSetupTab] = useState<'create' | 'join'>(
     pendingInviteCode ? 'join' : initialSetupTab,
   );
   const [skipTargetId, setSkipTargetId] = useState<string | null>(null);
   const [cleanTagOpen, setCleanTagOpen] = useState(false);
   const [selectedCleanTag, setSelectedCleanTag] = useState<CleanReasonTagId | undefined>(undefined);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   useEffect(() => {
     if (pendingInviteCode) {
@@ -194,20 +217,24 @@ export function SurveyRouteNavigator({
     return m;
   }, [bias]);
 
-  const memberNext = useMemo(() => {
-    if (!plan || !teamRoom) return null;
-    return selectNextSegmentForMember(plan, teamRoom.segmentStates, teamMemberId);
-  }, [plan, teamRoom, teamMemberId]);
-
   const visibleSegments = useMemo(() => {
     if (!plan) return [];
-    if (!teamRoom || !onlyMySegments) return plan.segments;
-    const filtered = plan.segments.filter((seg) => {
-      const st = teamRoom.segmentStates[seg.id];
-      return st?.assignedMemberId === teamMemberId || st?.visitedByMemberId === teamMemberId;
-    });
-    return filtered.length > 0 ? filtered : plan.segments;
-  }, [plan, teamRoom, onlyMySegments, teamMemberId]);
+    let list = plan.segments;
+    if (teamRoom && onlyMySegments) {
+      const mine = list.filter((seg) => {
+        const st = teamRoom.segmentStates[seg.id];
+        return st?.assignedMemberId === teamMemberId || st?.visitedByMemberId === teamMemberId;
+      });
+      if (mine.length > 0) list = mine;
+    }
+    if (listFilter === 'unvisited') {
+      return list.filter((s) => !s.visited && !s.skipped);
+    }
+    if (listFilter === 'visited') {
+      return list.filter((s) => s.visited || s.skipped);
+    }
+    return list;
+  }, [plan, teamRoom, onlyMySegments, teamMemberId, listFilter]);
 
   const handleSubmitBoundary = async () => {
     if (!canBuildPlan || generating) return;
@@ -224,18 +251,18 @@ export function SurveyRouteNavigator({
         <div className="flex items-start justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-              <Route className="w-4 h-4 text-teal-700 shrink-0" />
-              調査をはじめる
+              <Paintbrush className="w-4 h-4 text-teal-700 shrink-0" />
+              塗り絵調査をはじめる
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
-              範囲を選ぶと繋がった道なりルートを自動作成。班でQR招待して分担調査もできます。
+              範囲を選ぶと通るべき道路が下絵として表示されます。歩いたりタップしたりして順番関係なく塗りつぶせます。
             </p>
           </div>
           {onClosePanel && (
             <button
               type="button"
               onClick={onClosePanel}
-              aria-label="調査ナビを閉じる"
+              aria-label="調査パネルを閉じる"
               className="p-2 min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
             >
               <X className="w-4 h-4" />
@@ -260,8 +287,8 @@ export function SurveyRouteNavigator({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Navigation className="w-3.5 h-3.5 shrink-0" />
-            新しく調査
+            <Paintbrush className="w-3.5 h-3.5 shrink-0" />
+            新しく塗る
           </button>
           <button
             type="button"
@@ -337,7 +364,7 @@ export function SurveyRouteNavigator({
               <div className="space-y-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 tabular-nums">
-                    <span>調査半径（徒歩で無理なく網羅できる範囲）</span>
+                    <span>調査半径（徒歩で塗りきれる範囲）</span>
                     <span className="text-teal-800 font-bold">{radiusMeters}m</span>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5">
@@ -391,6 +418,16 @@ export function SurveyRouteNavigator({
                 <div className="text-xs font-semibold text-slate-800">
                   地図上を3点以上タップして調査範囲を囲んでください
                 </div>
+                {onStartPolygonDraw && (
+                  <button
+                    type="button"
+                    onClick={onStartPolygonDraw}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-2 min-h-[40px] text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg"
+                  >
+                    <Pentagon className="w-3.5 h-3.5" />
+                    地図を見ながら手描きする
+                  </button>
+                )}
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 tabular-nums">
                   <span>指定済みの頂点：{polygonPoints.length}点（3点以上で作成可）</span>
                   <div className="flex items-center gap-1.5">
@@ -422,7 +459,7 @@ export function SurveyRouteNavigator({
                 htmlFor="survey-route-name"
                 className="block text-[11px] font-semibold text-slate-700 mb-1"
               >
-                調査ルート名（任意）
+                調査エリア名（任意）
               </label>
               <input
                 id="survey-route-name"
@@ -432,8 +469,8 @@ export function SurveyRouteNavigator({
                 onChange={(e) => setCustomName(e.target.value)}
                 placeholder={
                   draftMode === 'radius'
-                    ? `例：学校前通り 半径${radiusMeters}m 探究調査`
-                    : '例：通学路ブロック 網羅調査'
+                    ? `例：学校前通り 半径${radiusMeters}m 塗り絵調査`
+                    : '例：通学路ブロック 塗り絵調査'
                 }
                 className="w-full px-3 py-2 min-h-[38px] text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
@@ -458,12 +495,12 @@ export function SurveyRouteNavigator({
               {generating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  道路データから巡回ルートを作成中…
+                  道路データから下絵マップを作成中…
                 </>
               ) : (
                 <>
-                  <Navigation className="w-4 h-4" />
-                  道なり調査ルートを作成
+                  <Paintbrush className="w-4 h-4" />
+                  塗り絵マップを作成
                 </>
               )}
             </button>
@@ -473,14 +510,20 @@ export function SurveyRouteNavigator({
     );
   }
 
-  const nextSeg = teamRoom ? (memberNext?.segment ?? null) : (bias?.nextUnvisited ?? null);
+  const focusSeg = selectedSegment ?? nearestUnvisited?.segment ?? null;
+  const isShowingSelected = Boolean(selectedSegment);
   const totalKm = (plan.totalLengthMeters / 1000).toFixed(2);
   const visitedCount = bias?.visitedSegments ?? 0;
   const skippedCount = bias?.skippedSegments ?? 0;
   const activeCount = bias?.activeSegments ?? plan.segments.length;
+  const unvisitedCount = bias?.unvisitedSegments ?? 0;
   const coveragePct = bias?.coveragePct ?? 0;
-  const distanceToNextMeters =
-    gpsPosition && nextSeg ? Math.round(haversineMeters(gpsPosition, nextSeg.midpoint)) : null;
+  const distanceToFocusMeters =
+    gpsPosition && focusSeg
+      ? Math.round(haversineMeters(gpsPosition, focusSeg.midpoint))
+      : !isShowingSelected && nearestUnvisited
+        ? nearestUnvisited.distanceMeters
+        : null;
 
   return (
     <div data-testid="survey-route-navigator" className="space-y-4">
@@ -493,23 +536,63 @@ export function SurveyRouteNavigator({
               {plan.roundNumber && plan.roundNumber > 1 ? `（第${plan.roundNumber}回）` : ''}
             </h2>
             <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-              {plan.source === 'osm_roads' ? 'OSM実道路' : '網羅ライン'} · {activeCount}区間
+              {plan.source === 'osm_roads' ? 'OSM実道路' : '網羅ライン'} · {activeCount}本
               {skippedCount > 0 ? `（除外${skippedCount}）` : ''} · {totalKm}km · 経過
               {elapsedMinutes}分{walkedMeters > 0 ? ` · 実歩${walkedMeters}m` : ''}
             </p>
           </div>
-          {!teamRoom && (
-            <button
-              type="button"
-              onClick={onResetPlan}
-              title="範囲を再設定"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0"
-            >
-              <RotateCcw className="w-3 h-3" />
-              再設定
-            </button>
-          )}
+          <div className="flex items-center gap-1 shrink-0">
+            {onReturnToNormalMap && (
+              <button
+                type="button"
+                onClick={onReturnToNormalMap}
+                title="進捗を保持したまま通常マップへ戻る"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+              >
+                <MapIcon className="w-3 h-3" />
+                通常マップ
+              </button>
+            )}
+            {!teamRoom && (
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen((v) => !v)}
+                title="塗り絵をリセットして新しく作り直す"
+                className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg whitespace-nowrap"
+              >
+                <RotateCcw className="w-3 h-3" />
+                リセット
+              </button>
+            )}
+          </div>
         </div>
+
+        {confirmResetOpen && !teamRoom && (
+          <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2">
+            <div className="text-[11px] font-semibold text-rose-900">
+              現在の塗り絵進捗をリセットしますか？（通常マップに戻るだけなら進捗は消えません）
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmResetOpen(false);
+                  onResetPlan();
+                }}
+                className="px-2.5 py-1.5 text-[11px] font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg whitespace-nowrap"
+              >
+                リセットして作り直す
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(false)}
+                className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+              >
+                キャンセル
+              </button>
+            </div>
+          </div>
+        )}
 
         {plan.sourceNote && (
           <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
@@ -517,22 +600,55 @@ export function SurveyRouteNavigator({
           </p>
         )}
 
-        {/* Coverage Progress Bar */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-xs tabular-nums">
-            <span className="font-semibold text-slate-700">
-              {teamRoom ? 'チーム全体の踏破進捗' : '踏破進捗'}
+        {/* Coloring Coverage Achievement Meter + Quick Expand */}
+        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+          <div className="flex items-baseline justify-between gap-2 tabular-nums">
+            <span className="text-xs font-semibold text-slate-700">
+              {teamRoom ? 'チーム達成度' : '塗り絵達成度'}
             </span>
-            <span className="font-bold text-teal-800">
-              {coveragePct}%（{visitedCount}/{activeCount}区間）
+            <span className="text-sm font-bold text-emerald-700">
+              {coveragePct}%
+              <span className="text-[11px] font-medium text-slate-500 ml-1.5">
+                {visitedCount}/{activeCount}本 · {((bias?.visitedLengthMeters ?? 0) / 1000).toFixed(2)}/{totalKm}km
+              </span>
             </span>
           </div>
-          <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+          <div className="h-2.5 w-full bg-slate-200/80 rounded-full overflow-hidden">
             <div
-              className="h-full bg-teal-700 transition-all duration-300"
+              className="h-full bg-emerald-600 transition-all duration-300"
               style={{ width: `${Math.min(100, coveragePct)}%` }}
             />
           </div>
+          {(onExpandOutward || onFitLoadedCanvas) && (
+            <div className="flex items-center gap-1.5 pt-0.5">
+              {onExpandOutward && (
+                <button
+                  type="button"
+                  data-testid="nav-expand-outward-btn"
+                  onClick={onExpandOutward}
+                  disabled={expandingCanvas}
+                  className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold text-teal-900 bg-white border border-teal-200 hover:bg-teal-50 disabled:opacity-50 rounded-lg whitespace-nowrap"
+                >
+                  {expandingCanvas ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Plus className="w-3 h-3" />
+                  )}
+                  {expandingCanvas ? '周囲の道を追加中…' : '範囲を外側へ広げる'}
+                </button>
+              )}
+              {onFitLoadedCanvas && (
+                <button
+                  type="button"
+                  onClick={onFitLoadedCanvas}
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  全体表示
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Multi-user Team Survey Room Panel */}
@@ -555,25 +671,25 @@ export function SurveyRouteNavigator({
           onOpenQrModal={onOpenTeamQr}
         />
 
-        {/* Display Mode Switch + GPS Tracking + Reorder */}
+        {/* Display Mode Switch + GPS Auto-Paint Toggle */}
         <div className="flex items-center gap-1.5 pt-1">
           <div
             role="group"
-            aria-label="調査ナビ表示モード"
+            aria-label="調査マップ表示モード"
             className="flex-1 grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl"
           >
             <button
               type="button"
-              data-testid="nav-mode-route"
-              onClick={() => onChangeDisplayMode('route')}
-              aria-pressed={displayMode === 'route'}
+              data-testid="nav-mode-coloring"
+              onClick={() => onChangeDisplayMode('coloring')}
+              aria-pressed={displayMode === 'coloring'}
               className={`py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                displayMode === 'route'
+                displayMode === 'coloring'
                   ? 'bg-white text-slate-900 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              道なり案内
+              塗り絵マップ
             </button>
             <button
               type="button"
@@ -601,20 +717,8 @@ export function SurveyRouteNavigator({
             }`}
           >
             <Crosshair className="w-3.5 h-3.5" />
-            GPS{gpsTracking ? '軌跡中' : ''}
+            {gpsTracking ? 'GPS塗り中' : 'GPS自動塗り'}
           </button>
-
-          {!teamRoom && (
-            <button
-              type="button"
-              onClick={onReorderFromCurrent}
-              title="現在地（または地図中央）から最短の連続順路へ並び替え"
-              aria-label="現在地から順路を最適化"
-              className="inline-flex items-center justify-center p-2 min-w-[36px] min-h-[36px] text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shrink-0"
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-teal-700" />
-            </button>
-          )}
         </div>
 
         {gpsError && (
@@ -624,98 +728,159 @@ export function SurveyRouteNavigator({
         )}
       </div>
 
-      {displayMode === 'route' ? (
+      {displayMode === 'coloring' ? (
         <div className="space-y-3">
-          {/* Next Segment Guidance Card */}
-          {nextSeg ? (
+          {/* Compact Coloring Key */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 px-1">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-5 h-0.5 border-t-2 border-dashed border-slate-500" />
+              未塗り（下絵）
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-5 h-1.5 rounded-full bg-emerald-500" />
+              {teamRoom ? '塗り済み（各自の色）' : '塗り済み'}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-5 h-0.5 border-t-2 border-dotted border-slate-300" />
+              通行不可
+            </span>
+          </div>
+
+          {/* Selected or Nearest Uncolored Context Card (No forced route order) */}
+          {unvisitedCount === 0 && !selectedSegment ? (
+            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
+              <div className="text-xs font-bold text-emerald-900">
+                全{activeCount}本の道路を塗り終えました！
+              </div>
+              <p className="text-[11px] text-emerald-800 leading-relaxed">
+                探究レポートを作成して、分布の偏り・原因仮説・改善提案をまとめましょう。
+              </p>
+              <button
+                type="button"
+                onClick={onFinishAndSummarize}
+                className="w-full py-2.5 min-h-[42px] text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg inline-flex items-center justify-center gap-1.5"
+              >
+                <FileText className="w-4 h-4" />
+                探究レポートを作成・保存する
+              </button>
+            </div>
+          ) : focusSeg ? (
             <div
-              data-testid="next-segment-card"
-              className="p-3.5 bg-teal-50/80 border border-teal-200 rounded-xl space-y-2.5"
+              data-testid="active-coloring-road-card"
+              className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold text-teal-800">
-                    {teamRoom
-                      ? memberNext?.isOwnAssignment
-                        ? `あなたの担当区間（#${nextSeg.orderIndex}）`
-                        : memberNext?.isHelpingTeammate
-                          ? `仲間の残りをヘルプ（#${nextSeg.orderIndex}）`
-                          : `次に進む道（区間 #${nextSeg.orderIndex}）`
-                      : `次に進む道（区間 #${nextSeg.orderIndex}）`}
+                    {isShowingSelected
+                      ? '選択中の道路'
+                      : 'いちばん近い未塗りの道'}
                   </div>
                   <div className="text-sm font-bold text-slate-900 truncate mt-0.5">
-                    {nextSeg.name}
+                    {focusSeg.name}
                   </div>
                   <div className="text-xs text-slate-600 tabular-nums mt-0.5">
-                    {nextSeg.bearingLabel}方向へ約{nextSeg.lengthMeters}m
-                    {distanceToNextMeters !== null ? ` · 現在地から約${distanceToNextMeters}m` : ''}
+                    延長 約{focusSeg.lengthMeters}m
+                    {distanceToFocusMeters !== null
+                      ? ` · 距離 約${distanceToFocusMeters}m`
+                      : ''}
+                    {focusSeg.visited ? ' · 塗り済み' : focusSeg.skipped ? ' · 対象外' : ' · 未塗り'}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onFocusSegment(nextSeg)}
-                  className="px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 bg-white border border-teal-200 hover:bg-teal-100 rounded-lg whitespace-nowrap shrink-0"
-                >
-                  地図で表示
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {unvisitedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onFocusNearestUnvisited}
+                      title="現在地または地図中央から一番近い未塗り道路を表示"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg whitespace-nowrap"
+                    >
+                      <LocateFixed className="w-3 h-3" />
+                      近くの未塗りへ
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {/* 3 Primary Field Actions */}
+              {/* Primary Field Actions */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   data-testid="nav-quick-log-btn"
                   onClick={() => {
-                    const pt = gpsPosition ?? nextSeg.midpoint;
-                    onQuickLogAt(pt.lat, pt.lng, nextSeg);
+                    const pt = gpsPosition ?? focusSeg.midpoint;
+                    onQuickLogAt(pt.lat, pt.lng, focusSeg);
                   }}
                   className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[42px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
                 >
                   <PlusCircle className="w-3.5 h-3.5 shrink-0" />
                   ここでゴミを記録
                 </button>
-                <button
-                  type="button"
-                  data-testid="complete-next-segment-btn"
-                  onClick={() => {
-                    onCompleteNextSegment(
-                      selectedCleanTag ? { cleanReasonTag: selectedCleanTag } : undefined,
-                    );
-                    setSelectedCleanTag(undefined);
-                    setCleanTagOpen(false);
-                  }}
-                  className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[42px] text-xs font-bold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-50 rounded-lg transition-colors"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  ゴミ0で完了
-                </button>
+                {focusSeg.skipped ? (
+                  <button
+                    type="button"
+                    onClick={() => onUnskipSegment(focusSeg.id)}
+                    className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[42px] text-xs font-bold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors"
+                  >
+                    除外を解除
+                  </button>
+                ) : focusSeg.visited ? (
+                  <button
+                    type="button"
+                    data-testid="toggle-focus-segment-btn"
+                    onClick={() => onToggleSegmentVisited(focusSeg.id)}
+                    className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[42px] text-xs font-bold text-emerald-900 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    塗り済み（戻す）
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="complete-next-segment-btn"
+                    onClick={() => {
+                      onCompleteSegmentClean(
+                        focusSeg.id,
+                        selectedCleanTag ? { cleanReasonTag: selectedCleanTag } : undefined,
+                      );
+                      setSelectedCleanTag(undefined);
+                      setCleanTagOpen(false);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 py-2 min-h-[42px] text-xs font-bold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-50 rounded-lg transition-colors"
+                  >
+                    <Paintbrush className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ゴミ0で塗る
+                  </button>
+                )}
               </div>
 
               {/* Secondary Clean-Reason & Unreachable Skip Row */}
-              <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setCleanTagOpen((v) => !v)}
-                  className="font-semibold text-teal-800 hover:underline"
-                >
-                  {selectedCleanTag
-                    ? `綺麗な理由：${CLEAN_REASON_TAG_META[selectedCleanTag].shortLabel}`
-                    : '＋ 綺麗な理由をメモ（任意）'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="nav-skip-next-btn"
-                  onClick={() =>
-                    setSkipTargetId((prev) => (prev === nextSeg.id ? null : nextSeg.id))
-                  }
-                  className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-rose-700"
-                >
-                  <Ban className="w-3 h-3" />
-                  通行不可スキップ
-                </button>
-              </div>
+              {!focusSeg.skipped && !focusSeg.visited && (
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setCleanTagOpen((v) => !v)}
+                    className="font-semibold text-teal-800 hover:underline"
+                  >
+                    {selectedCleanTag
+                      ? `綺麗な理由：${CLEAN_REASON_TAG_META[selectedCleanTag].shortLabel}`
+                      : '＋ 綺麗な理由をメモ（任意）'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="nav-skip-next-btn"
+                    onClick={() =>
+                      setSkipTargetId((prev) => (prev === focusSeg.id ? null : focusSeg.id))
+                    }
+                    className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-rose-700"
+                  >
+                    <Ban className="w-3 h-3" />
+                    通行不可で除外
+                  </button>
+                </div>
+              )}
 
-              {cleanTagOpen && (
+              {cleanTagOpen && !focusSeg.visited && !focusSeg.skipped && (
                 <div className="grid grid-cols-2 gap-1.5 pt-1">
                   {CLEAN_REASON_TAG_LIST.map((tag) => {
                     const active = selectedCleanTag === tag.id;
@@ -740,13 +905,13 @@ export function SurveyRouteNavigator({
                 </div>
               )}
 
-              {skipTargetId === nextSeg.id && (
+              {skipTargetId === focusSeg.id && (
                 <div
                   data-testid="skip-reason-picker"
                   className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5"
                 >
                   <div className="text-[11px] font-bold text-slate-700">
-                    通行不可の理由を選択（踏破率の分母から除外されます）
+                    通行不可の理由を選択（塗り対象から除外されます）
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     {SKIP_REASON_ENTRIES.map(([reasonKey, label]) => (
@@ -755,7 +920,7 @@ export function SurveyRouteNavigator({
                         type="button"
                         data-testid={`skip-reason-${reasonKey}`}
                         onClick={() => {
-                          onSkipSegment(nextSeg.id, reasonKey);
+                          onSkipSegment(focusSeg.id, reasonKey);
                           setSkipTargetId(null);
                         }}
                         className="px-2 py-1.5 min-h-[34px] text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-800 rounded-lg text-left"
@@ -767,188 +932,235 @@ export function SurveyRouteNavigator({
                 </div>
               )}
             </div>
-          ) : (
-            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
-              <div className="text-xs font-bold text-emerald-900">
-                全{activeCount}区間の調査を完了しました
-              </div>
-              <p className="text-[11px] text-emerald-800 leading-relaxed">
-                探究レポートを作成して、分布の偏り・原因仮説・改善提案をまとめましょう。
-              </p>
+          ) : null}
+
+          {/* Road List with Filter Tabs (All / Uncolored / Colored) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span className="font-semibold text-slate-700">
+                範囲内の道路（地図タップでも塗れます）
+              </span>
+              <span className="tabular-nums">未塗り {unvisitedCount}本</span>
+            </div>
+
+            <div
+              role="group"
+              aria-label="道路リストの絞り込み"
+              className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl text-[11px] font-semibold"
+            >
               <button
                 type="button"
-                onClick={onFinishAndSummarize}
-                className="w-full py-2.5 min-h-[42px] text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg inline-flex items-center justify-center gap-1.5"
+                onClick={() => setListFilter('all')}
+                aria-pressed={listFilter === 'all'}
+                className={`py-1.5 rounded-lg transition-colors tabular-nums ${
+                  listFilter === 'all'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                <FileText className="w-4 h-4" />
-                探究レポートを作成・保存する
+                すべて ({plan.segments.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setListFilter('unvisited')}
+                aria-pressed={listFilter === 'unvisited'}
+                className={`py-1.5 rounded-lg transition-colors tabular-nums ${
+                  listFilter === 'unvisited'
+                    ? 'bg-white text-teal-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                未塗り ({unvisitedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setListFilter('visited')}
+                aria-pressed={listFilter === 'visited'}
+                className={`py-1.5 rounded-lg transition-colors tabular-nums ${
+                  listFilter === 'visited'
+                    ? 'bg-white text-emerald-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                塗り済 ({visitedCount + skippedCount})
               </button>
             </div>
-          )}
 
-          {/* Ordered Road Segment Checklist */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span className="font-semibold text-slate-700">
-                道なり巡回リスト（タップで踏破/スキップ）
-              </span>
-              <span className="tabular-nums">残り {bias?.unvisitedSegments ?? 0}区間</span>
-            </div>
             <ul className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden max-h-[260px] overflow-y-auto bg-white">
-              {visibleSegments.map((seg) => {
-                const isNext = nextSeg?.id === seg.id;
-                const stat = segmentStatMap.get(seg.id);
-                const segState = teamRoom?.segmentStates[seg.id];
-                const assignedMember = segState?.assignedMemberId
-                  ? memberById.get(segState.assignedMemberId)
-                  : undefined;
-                const isMine = segState?.assignedMemberId === teamMemberId;
-                const isSkipped = Boolean(seg.skipped);
+              {visibleSegments.length === 0 ? (
+                <li className="px-3 py-6 text-center text-xs text-slate-500">
+                  {listFilter === 'unvisited'
+                    ? '未塗りの道路は残っていません。'
+                    : '該当する道路がありません。'}
+                </li>
+              ) : (
+                visibleSegments.map((seg) => {
+                  const isFocused = focusSeg?.id === seg.id;
+                  const stat = segmentStatMap.get(seg.id);
+                  const segState = teamRoom?.segmentStates[seg.id];
+                  const assignedMember = segState?.assignedMemberId
+                    ? memberById.get(segState.assignedMemberId)
+                    : undefined;
+                  const paintedMember = segState?.visitedByMemberId
+                    ? memberById.get(segState.visitedByMemberId)
+                    : undefined;
+                  const isMine = segState?.assignedMemberId === teamMemberId;
+                  const isSkipped = Boolean(seg.skipped);
 
-                return (
-                  <li
-                    key={seg.id}
-                    className={`px-2.5 py-2 text-xs transition-colors ${
-                      isSkipped
-                        ? 'bg-slate-50/80'
-                        : isNext
-                          ? 'bg-teal-50/70'
-                          : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      {isSkipped ? (
+                  return (
+                    <li
+                      key={seg.id}
+                      className={`px-2.5 py-2 text-xs transition-colors ${
+                        isSkipped
+                          ? 'bg-slate-50/80'
+                          : isFocused
+                            ? 'bg-teal-50/70'
+                            : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        {isSkipped ? (
+                          <button
+                            type="button"
+                            onClick={() => onUnskipSegment(seg.id)}
+                            aria-label={`${seg.name}の除外を解除`}
+                            className="p-1 shrink-0 text-slate-400 hover:text-teal-700"
+                            title="除外を解除して未塗りに戻す"
+                          >
+                            <Ban className="w-4 h-4" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onToggleSegmentVisited(seg.id)}
+                            aria-label={`${seg.name}を${seg.visited ? '未塗りに戻す' : '塗り済みにする'}`}
+                            className="p-1 shrink-0 text-teal-700 hover:text-teal-900"
+                          >
+                            {seg.visited ? (
+                              <CheckCircle2
+                                className="w-4 h-4"
+                                style={{ color: paintedMember?.color ?? '#059669' }}
+                              />
+                            ) : (
+                              <Circle className="w-4 h-4 text-slate-300" />
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => onUnskipSegment(seg.id)}
-                          aria-label={`区間${seg.orderIndex}のスキップを解除`}
-                          className="p-1 shrink-0 text-slate-400 hover:text-teal-700"
-                          title="スキップ解除して未調査に戻す"
+                          onClick={() => {
+                            onSelectSegment(seg);
+                            onFocusSegment(seg);
+                          }}
+                          className="flex-1 min-w-0 text-left"
                         >
-                          <Ban className="w-4 h-4" />
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`font-semibold truncate ${
+                                isSkipped
+                                  ? 'text-slate-400 line-through'
+                                  : seg.visited
+                                    ? 'text-slate-700'
+                                    : 'text-slate-900'
+                              }`}
+                            >
+                              {seg.name}
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                              {seg.lengthMeters}m
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-[10px] text-slate-500 tabular-nums mt-0.5">
+                            {isSkipped && (
+                              <span className="text-slate-500 font-medium">
+                                通行不可：{seg.skipReason ? SKIP_REASON_LABELS[seg.skipReason] : '除外'}
+                              </span>
+                            )}
+                            {!isSkipped && assignedMember && !seg.visited && (
+                              <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: assignedMember.color }}
+                                />
+                                {isMine ? 'あなた担当' : `${assignedMember.displayName}担当`}
+                              </span>
+                            )}
+                            {!isSkipped && seg.visited && segState?.visitedByName && (
+                              <span
+                                className="font-medium"
+                                style={{ color: paintedMember?.color ?? '#047857' }}
+                              >
+                                塗り：{segState.visitedByName}
+                              </span>
+                            )}
+                            {!isSkipped && seg.visited && stat && (
+                              <span>
+                                {stat.reportCount === 0
+                                  ? seg.cleanReasonTag
+                                    ? `ゴミ0（${CLEAN_REASON_TAG_META[seg.cleanReasonTag].shortLabel}）`
+                                    : 'ゴミ0件'
+                                  : `発見 ${stat.reportCount}件 (${stat.densityPer100m}/100m)`}
+                              </span>
+                            )}
+                          </div>
                         </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onToggleSegmentVisited(seg.id)}
-                          aria-label={`区間${seg.orderIndex}を${seg.visited ? '未調査に戻す' : '踏破済みにする'}`}
-                          className="p-1 shrink-0 text-teal-700 hover:text-teal-900"
-                        >
-                          {seg.visited ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                          ) : (
-                            <Circle className="w-4 h-4 text-slate-300" />
-                          )}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onFocusSegment(seg)}
-                        className="flex-1 min-w-0 text-left"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`font-semibold truncate ${
-                              isSkipped
-                                ? 'text-slate-400 line-through'
-                                : seg.visited
-                                  ? 'text-slate-500 line-through'
-                                  : 'text-slate-900'
+
+                        {isSkipped ? (
+                          <button
+                            type="button"
+                            onClick={() => onUnskipSegment(seg.id)}
+                            className="px-2 py-1 text-[10px] font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-md shrink-0"
+                          >
+                            戻す
+                          </button>
+                        ) : teamRoom && !seg.visited && onClaimSegment ? (
+                          <button
+                            type="button"
+                            onClick={() => onClaimSegment(seg.id)}
+                            className={`px-2 py-1 text-[10px] font-semibold rounded-md border shrink-0 transition-colors ${
+                              isMine
+                                ? 'border-teal-300 bg-teal-50 text-teal-800'
+                                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
                             }`}
                           >
-                            #{seg.orderIndex} {seg.name}
-                          </span>
-                          <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
-                            {seg.bearingLabel} · {seg.lengthMeters}m
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-500 tabular-nums mt-0.5">
-                          {isSkipped && (
-                            <span className="text-slate-500 font-medium">
-                              通行不可：{seg.skipReason ? SKIP_REASON_LABELS[seg.skipReason] : '除外'}
-                            </span>
-                          )}
-                          {!isSkipped && assignedMember && !seg.visited && (
-                            <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                              <span
-                                className="w-2 h-2 rounded-full shrink-0"
-                                style={{ backgroundColor: assignedMember.color }}
-                              />
-                              {isMine ? 'あなた担当' : `${assignedMember.displayName}担当`}
-                            </span>
-                          )}
-                          {!isSkipped && seg.visited && segState?.visitedByName && (
-                            <span className="text-emerald-700 font-medium">
-                              踏破：{segState.visitedByName}
-                            </span>
-                          )}
-                          {!isSkipped && seg.visited && stat && (
-                            <span>
-                              {stat.reportCount === 0
-                                ? seg.cleanReasonTag
-                                  ? `ゴミ0（${CLEAN_REASON_TAG_META[seg.cleanReasonTag].shortLabel}）`
-                                  : 'ゴミ0件'
-                                : `発見 ${stat.reportCount}件 (${stat.densityPer100m}/100m)`}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-
-                      {isSkipped ? (
-                        <button
-                          type="button"
-                          onClick={() => onUnskipSegment(seg.id)}
-                          className="px-2 py-1 text-[10px] font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-md shrink-0"
-                        >
-                          戻す
-                        </button>
-                      ) : teamRoom && !seg.visited && onClaimSegment ? (
-                        <button
-                          type="button"
-                          onClick={() => onClaimSegment(seg.id)}
-                          className={`px-2 py-1 text-[10px] font-semibold rounded-md border shrink-0 transition-colors ${
-                            isMine
-                              ? 'border-teal-300 bg-teal-50 text-teal-800'
-                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                          }`}
-                        >
-                          {isMine ? '担当中' : '担当'}
-                        </button>
-                      ) : !seg.visited ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSkipTargetId((prev) => (prev === seg.id ? null : seg.id))
-                          }
-                          aria-label={`区間${seg.orderIndex}を通行不可スキップ`}
-                          className="p-1 text-slate-400 hover:text-rose-600 rounded shrink-0"
-                          title="通行不可としてスキップ"
-                        >
-                          <Ban className="w-3.5 h-3.5" />
-                        </button>
-                      ) : null}
-                    </div>
-
-                    {skipTargetId === seg.id && !isNext && (
-                      <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap gap-1">
-                        {SKIP_REASON_ENTRIES.map(([reasonKey, label]) => (
-                          <button
-                            key={reasonKey}
-                            type="button"
-                            onClick={() => {
-                              onSkipSegment(seg.id, reasonKey);
-                              setSkipTargetId(null);
-                            }}
-                            className="px-2 py-1 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-rose-50 hover:text-rose-800 rounded-md"
-                          >
-                            {label}
+                            {isMine ? '担当中' : '担当'}
                           </button>
-                        ))}
+                        ) : !seg.visited ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSkipTargetId((prev) => (prev === seg.id ? null : seg.id))
+                            }
+                            aria-label={`${seg.name}を通行不可として除外`}
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded shrink-0"
+                            title="通行不可として除外"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
                       </div>
-                    )}
-                  </li>
-                );
-              })}
+
+                      {skipTargetId === seg.id && focusSeg?.id !== seg.id && (
+                        <div className="mt-2 pt-2 border-t border-slate-100 flex flex-wrap gap-1">
+                          {SKIP_REASON_ENTRIES.map(([reasonKey, label]) => (
+                            <button
+                              key={reasonKey}
+                              type="button"
+                              onClick={() => {
+                                onSkipSegment(seg.id, reasonKey);
+                                setSkipTargetId(null);
+                              }}
+                              className="px-2 py-1 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-rose-50 hover:text-rose-800 rounded-md"
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })
+              )}
             </ul>
           </div>
 
@@ -973,13 +1185,13 @@ export function SurveyRouteNavigator({
                   {bias.biasHeadline}
                 </div>
                 <p className="text-[11px] text-slate-500 leading-relaxed">
-                  未調査・通行不可スキップ区間は分母から除外し、実踏破区間だけで密度・偏りを算出しています。
+                  未塗り・通行不可の道路は分母から除外し、塗り終えた道路だけで密度・偏りを算出しています。
                 </p>
               </div>
 
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2.5 bg-white border border-slate-200 rounded-xl">
-                  <div className="text-[10px] font-semibold text-slate-500">踏破率</div>
+                  <div className="text-[10px] font-semibold text-slate-500">塗り率</div>
                   <div className="text-base font-bold text-slate-900 tabular-nums mt-0.5">
                     {bias.coveragePct}%
                   </div>
@@ -1003,7 +1215,7 @@ export function SurveyRouteNavigator({
                 <div className="flex items-center justify-between px-2.5 py-2 bg-white border border-slate-200 rounded-lg">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" />
-                    ゴミ集中区間
+                    ゴミ集中道路
                   </span>
                   <span className="font-bold text-slate-900">{bias.hotspotSegmentCount}</span>
                 </div>
@@ -1026,7 +1238,7 @@ export function SurveyRouteNavigator({
                 <div className="flex items-center justify-between px-2.5 py-2 bg-white border border-slate-200 rounded-lg">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-slate-400 shrink-0" />
-                    未調査{bias.skippedSegments > 0 ? `/除外${bias.skippedSegments}` : ''}
+                    未塗り{bias.skippedSegments > 0 ? `/除外${bias.skippedSegments}` : ''}
                   </span>
                   <span className="font-bold text-slate-900">{bias.unvisitedSegments}</span>
                 </div>
@@ -1035,7 +1247,7 @@ export function SurveyRouteNavigator({
               {bias.topHotspots.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold text-slate-700">
-                    ゴミが集中している道路区間（上位）
+                    ゴミが集中している道路（上位）
                   </div>
                   <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-white overflow-hidden">
                     {bias.topHotspots.map((spot) => (
@@ -1048,7 +1260,7 @@ export function SurveyRouteNavigator({
                         <span className="flex items-center gap-1.5 min-w-0">
                           <MapPin className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                           <span className="font-semibold text-slate-900 truncate">
-                            #{spot.orderIndex} {spot.name}
+                            {spot.name}
                           </span>
                         </span>
                         <span className="text-[11px] text-slate-600 tabular-nums whitespace-nowrap shrink-0">
@@ -1063,7 +1275,7 @@ export function SurveyRouteNavigator({
               {teamRoom && teamMemberStats.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold text-slate-700">
-                    メンバー別の調査実績（合算）
+                    メンバー別の塗り絵実績（合算）
                   </div>
                   <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-white overflow-hidden">
                     {teamMemberStats.map((m) => (
@@ -1081,7 +1293,7 @@ export function SurveyRouteNavigator({
                           </span>
                         </span>
                         <span className="text-[11px] text-slate-600 tabular-nums whitespace-nowrap shrink-0">
-                          {m.completedSegments}区間（{m.completedMeters}m） · 発見{m.reportCount}件
+                          {m.completedSegments}本（{m.completedMeters}m） · 発見{m.reportCount}件
                         </span>
                       </div>
                     ))}
@@ -1101,10 +1313,10 @@ export function SurveyRouteNavigator({
               {bias.unvisitedSegments > 0 && (
                 <button
                   type="button"
-                  onClick={() => onChangeDisplayMode('route')}
+                  onClick={() => onChangeDisplayMode('coloring')}
                   className="w-full py-2 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-xl transition-colors"
                 >
-                  未調査の{bias.unvisitedSegments}区間を続けて歩く
+                  未塗りの{bias.unvisitedSegments}本を続けて塗る
                 </button>
               )}
             </>

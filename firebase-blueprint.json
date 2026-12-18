@@ -208,6 +208,40 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WalkedTrack": {
+      "title": "WalkedTrack",
+      "description": "Recorded GPS or manually traced walked path marking surveyed roads so clean areas without litter photos remain visible.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recorderDisplayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "startedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "endedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "durationMinutes": { "type": "number" },
+        "distanceMeters": { "type": "number" },
+        "recordMode": { "type": "string", "enum": ["gps", "manual", "mixed"] },
+        "visibility": { "type": "string", "enum": ["shared", "private"] },
+        "points": { "type": "array", "description": "Compact array of {lat, lng, stroke, src} coordinates (2 to 800 points)." },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "recorderDisplayName",
+        "title",
+        "startedAt",
+        "endedAt",
+        "durationMinutes",
+        "distanceMeters",
+        "recordMode",
+        "visibility",
+        "points",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -238,6 +272,10 @@
     "/surveyRecords/{recordId}": {
       "schema": { "$ref": "#/entities/SurveyRecord" },
       "description": "Saved field survey archives, inquiry reports, and same-area Before/After comparison snapshots."
+    },
+    "/walkedTracks/{trackId}": {
+      "schema": { "$ref": "#/entities/WalkedTrack" },
+      "description": "Shared and personal walked-path trails marking surveyed roads."
     }
   }
 }

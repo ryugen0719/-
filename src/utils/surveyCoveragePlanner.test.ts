@@ -6,8 +6,12 @@ import {
   buildFallbackGridSegments,
   buildOverpassRoadQuery,
   computeDistributionBias,
+  computeSegmentsBounds,
+  distanceToLoadedSegmentsMeters,
+  findNearestUnvisitedSegment,
   isPointInPolygon,
   markSegmentsVisitedNearPoint,
+  mergeCoveragePlanExpansion,
   validateSurveyBoundaryInput,
   type SurveyBoundary,
 } from './surveyCoveragePlanner';
@@ -301,3 +305,101 @@ test('computeDistributionBias excludes skipped segments from active denominator'
   assert.equal(bias.nextUnvisited, null);
 });
 
+test('findNearestUnvisitedSegment locates the closest uncolored road in any order', () => {
+  const boundary: SurveyBoundary = {
+    mode: 'radius',
+    center: { lat: 35.6895, lng: 139.6917 },
+    radiusMeters: 300,
+  };
+  const plan = buildCoveragePlanFromOverpass({
+    boundary,
+    overpass: {
+      elements: [
+        { type: 'node', id: 1, lat: 35.689, lon: 139.6905 },
+        { type: 'node', id: 2, lat: 35.689, lon: 139.6912 },
+        { type: 'node', id: 3, lat: 35.6902, lon: 139.6915 },
+        { type: 'node', id: 4, lat: 35.6902, lon: 139.6922 },
+        { type: 'way', id: 501, nodes: [1, 2], tags: { highway: 'residential', name: '南の道' } },
+        { type: 'way', id: 502, nodes: [3, 4], tags: { highway: 'residential', name: '北の道' } },
+      ],
+    },
+  });
+
+  // Near 北の道 -> returns 北の道 even if 南の道 appeared first
+  const nearNorth = findNearestUnvisitedSegment(plan, { lat: 35.6902, lng: 139.6918 });
+  assert.ok(nearNorth);
+  assert.equal(nearNorth.segment.name, '北の道');
+
+  // When 北の道 is already colored, nearest uncolored falls back to 南の道
+  const halfColored = {
+    ...plan,
+    segments: plan.segments.map((s) =>
+      s.name === '北の道' ? { ...s, visited: true } : s,
+    ),
+  };
+  const nextNearest = findNearestUnvisitedSegment(halfColored, { lat: 35.6902, lng: 139.6918 });
+  assert.ok(nextNearest);
+  assert.equal(nextNearest.segment.name, '南の道');
+});
+
+test('mergeCoveragePlanExpansion preserves colored progress and deduplicates overlapping roads', () => {
+  const baseBoundary: SurveyBoundary = {
+    mode: 'radius',
+    center: { lat: 35.6895, lng: 139.6915 },
+    radiusMeters: 250,
+  };
+  const basePlan = buildCoveragePlanFromOverpass({
+    boundary: baseBoundary,
+    overpass: {
+      elements: [
+        { type: 'node', id: 1, lat: 35.689, lon: 139.691 },
+        { type: 'node', id: 2, lat: 35.689, lon: 139.6916 },
+        { type: 'way', id: 601, nodes: [1, 2], tags: { highway: 'residential', name: '既存通り' } },
+      ],
+    },
+  });
+
+  const coloredBase = {
+    ...basePlan,
+    segments: basePlan.segments.map((s) => ({
+      ...s,
+      visited: true,
+      visitedAt: '2026-12-18T02:00:00.000Z',
+    })),
+  };
+
+  const incomingPlan = buildCoveragePlanFromOverpass({
+    boundary: {
+      mode: 'radius',
+      center: { lat: 35.6905, lng: 139.692 },
+      radiusMeters: 250,
+    },
+    overpass: {
+      elements: [
+        // Overlapping road (same coordinates)
+        { type: 'node', id: 10, lat: 35.689, lon: 139.691 },
+        { type: 'node', id: 11, lat: 35.689, lon: 139.6916 },
+        // Brand-new neighboring road
+        { type: 'node', id: 12, lat: 35.6908, lon: 139.692 },
+        { type: 'node', id: 13, lat: 35.6908, lon: 139.6928 },
+        { type: 'way', id: 601, nodes: [10, 11], tags: { highway: 'residential', name: '既存通り' } },
+        { type: 'way', id: 602, nodes: [12, 13], tags: { highway: 'residential', name: '拡張先の道' } },
+      ],
+    },
+  });
+
+  const merged = mergeCoveragePlanExpansion(coloredBase, incomingPlan);
+  assert.equal(merged.addedCount, 1);
+  assert.equal(merged.skippedDuplicates, 1);
+  assert.equal(merged.plan.segments.length, 2);
+  assert.equal(merged.plan.segments[0].name, '既存通り');
+  assert.equal(merged.plan.segments[0].visited, true);
+  assert.equal(merged.plan.segments[1].name, '拡張先の道');
+  assert.equal(merged.plan.segments[1].visited, false);
+
+  const bounds = computeSegmentsBounds(merged.plan.segments);
+  assert.ok(bounds);
+  assert.ok(bounds.approxRadiusMeters >= 100);
+  const farDist = distanceToLoadedSegmentsMeters({ lat: 35.695, lng: 139.695 }, merged.plan.segments);
+  assert.ok(farDist > 300);
+});

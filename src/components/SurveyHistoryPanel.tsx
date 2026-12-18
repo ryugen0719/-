@@ -96,7 +96,7 @@ export function SurveyHistoryPanel({
           <History className="w-7 h-7 text-slate-400 mx-auto" />
           <div className="text-xs font-bold text-slate-800">保存済みの調査履歴はまだありません</div>
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            調査ルートを歩いて「調査を終了してまとめる」を押すと、ここに保存されます。同じ範囲で2回目を調査すると Before / After の比較も自動生成されます。
+            調査エリアの道を塗り進めて「調査を終了してまとめる」を押すと、ここに保存されます。同じ範囲で2回目を調査すると Before / After の比較も自動生成されます。
           </p>
         </div>
       </div>
@@ -208,7 +208,7 @@ export function SurveyHistoryPanel({
                   className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
                 >
                   <span className="font-semibold text-slate-800 truncate">
-                    #{diff.orderIndex} {diff.name}
+                    {diff.name}
                   </span>
                   <span className="tabular-nums whitespace-nowrap shrink-0 text-slate-600">
                     {diff.beforeCount}件 → {diff.afterCount}件

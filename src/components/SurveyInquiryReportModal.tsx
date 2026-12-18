@@ -291,7 +291,7 @@ export function SurveyInquiryReportModal({
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-slate-900 truncate">
-                          #{spot.orderIndex} {spot.name}
+                          {spot.name}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {spot.dominantCategory
@@ -325,7 +325,7 @@ export function SurveyInquiryReportModal({
                     {b.cleanHighlights.slice(0, 4).map((c) => (
                       <li key={c.segmentId} className="flex items-baseline justify-between gap-2">
                         <span className="font-medium truncate">
-                          #{c.orderIndex} {c.name}
+                          {c.name}
                         </span>
                         <span className="text-[11px] text-emerald-800 shrink-0">
                           {c.cleanReasonTag

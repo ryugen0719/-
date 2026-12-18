@@ -199,7 +199,7 @@ export function TeamSurveyPanel({
               }`}
             >
               <Shuffle className="w-3.5 h-3.5 shrink-0" />
-              人数で均等分担
+              人数でエリア分担
             </button>
             <button
               type="button"
@@ -212,13 +212,13 @@ export function TeamSurveyPanel({
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
               }`}
             >
-              各自で自由担当
+              各自で自由塗り
             </button>
           </div>
           <p className="text-[10px] text-slate-500 leading-relaxed">
             {room.divisionMode === 'auto_split'
-              ? '未調査の道路をメンバー人数で重複なく均等割り当てしています（途中参加でも自動再配分）。'
-              : '地図やリストの道路をタップすると各自が踏破・スキップを記録でき、全員にリアルタイム同期されます。'}
+              ? '未塗りの道路をメンバー人数でエリア分けしています。歩いたりタップすると各自の色で塗られます。'
+              : '歩いた道やタップした道が自分のペイント色でリアルタイムに塗られ、全員の地図に同期されます。'}
           </p>
         </div>
 
@@ -326,7 +326,7 @@ export function TeamSurveyPanel({
           {!createOpen && !joinOpen && (
             <div className="flex items-center justify-between gap-2">
               <p className="text-[11px] text-slate-500">
-                仲間と道を均等に分担し、踏破状況とゴミ発見をリアルタイム同期します。
+                仲間と色分けして地図を塗りつぶし、踏破状況とゴミ発見をリアルタイム同期します。
               </p>
               <button
                 type="button"

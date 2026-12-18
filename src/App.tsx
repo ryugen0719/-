@@ -4,20 +4,19 @@ import {
   ArrowLeft,
   BarChart3,
   LayoutGrid,
+  Map as MapIcon,
   PlusCircle,
-  Route,
   User as UserIcon,
-  Users,
   X,
 } from 'lucide-react';
 import {
   auth,
   createCloudReport,
   createCloudSurveyArea,
-  createCloudSurveyRecord,
   createCloudSurveySession,
+  createCloudWalkedTrack,
   deleteCloudReport,
-  deleteCloudSurveyRecord,
+  deleteCloudWalkedTrack,
   ensureUserProfile,
   fetchSurveyAreas,
   fetchSurveySessions,
@@ -25,9 +24,9 @@ import {
   logOutUser,
   signInWithGoogle,
   subscribeReports,
-  subscribeSurveyRecords,
+  subscribeWalkedTracks,
   updateCloudReport,
-  updateCloudSurveyRecord,
+  updateCloudWalkedTrack,
   updateUserDisplayName,
   uploadReportPhoto,
 } from './lib/firebase';
@@ -48,14 +47,13 @@ import type {
 } from './types/litter';
 import { buildAnonymizedCsv } from './utils/litterAnalytics';
 import { deleteLocalPhoto, saveLocalPhoto } from './utils/localPhotoStore';
-import { haversineMeters } from './utils/surveyCoveragePlanner';
 import {
-  loadSavedSurveyRecords,
-  saveSavedSurveyRecords,
-  type SavedSurveyRecord,
-} from './utils/surveyInquiryReport';
-import { mergeTeamReports } from './utils/teamSurvey';
-import { useTeamSurveyRoom } from './hooks/useTeamSurveyRoom';
+  haversineWalkMeters,
+  loadLocalWalkedTracks,
+  saveLocalWalkedTracks,
+  type WalkedTrack,
+  type WalkedTrackVisibility,
+} from './utils/walkedTracks';
 import { HomeView } from './components/HomeView';
 import { LitterMapView } from './components/LitterMapView';
 import type { QuickSurveyLogPayload } from './components/SurveyQuickLogSheet';
@@ -119,8 +117,8 @@ function loadUserRecordsPurgingDummy<T extends { id: string }>(
   return fallback;
 }
 
-const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Route }[] = [
-  { id: 'map', label: '調査', icon: Route },
+const NAV_ITEMS: { id: NavTab; label: string; icon: typeof MapIcon }[] = [
+  { id: 'map', label: 'マップ', icon: MapIcon },
   { id: 'register', label: '登録', icon: PlusCircle },
   { id: 'analytics', label: '分析', icon: BarChart3 },
   { id: 'home', label: '概要', icon: LayoutGrid },
@@ -141,10 +139,10 @@ export default function App() {
     loadUserRecordsPurgingDummy(LOCAL_REPORTS_KEY, LEGACY_REPORT_KEYS, SEED_REPORTS),
   );
   const [cloudReports, setCloudReports] = useState<LitterReport[]>([]);
-  const [localSurveyRecords, setLocalSurveyRecords] = useState<SavedSurveyRecord[]>(() =>
-    loadSavedSurveyRecords(),
+  const [localWalkedTracks, setLocalWalkedTracks] = useState<WalkedTrack[]>(() =>
+    loadLocalWalkedTracks(),
   );
-  const [cloudSurveyRecords, setCloudSurveyRecords] = useState<SavedSurveyRecord[]>([]);
+  const [cloudWalkedTracks, setCloudWalkedTracks] = useState<WalkedTrack[]>([]);
 
   const [areas, setAreas] = useState<SurveyArea[]>(() =>
     loadLocalJson(LOCAL_AREAS_KEY, SEED_SURVEY_AREAS),
@@ -164,7 +162,7 @@ export default function App() {
     zoom?: number;
   } | null>(null);
   const [mapInitialSpotFilter, setMapInitialSpotFilter] = useState<MicroSpotType | null>(null);
-  const [openNavigatorSignal, setOpenNavigatorSignal] = useState(0);
+  const [openTracksSignal, setOpenTracksSignal] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   const isSignedIn = Boolean(firebaseUser && userProfile);
@@ -173,23 +171,6 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
-
-  const team = useTeamSurveyRoom({
-    signedInUserId: firebaseUser?.uid,
-    signedInDisplayName: userProfile?.displayName,
-    onRoomJoined: () => {
-      setActiveTab('map');
-    },
-    onToast: showToast,
-  });
-
-  // Automatically jump to Map + Navigator when landing on an invite link (?room=CODE)
-  useEffect(() => {
-    if (team.pendingInviteCode) {
-      setActiveTab('map');
-      setOpenNavigatorSignal((n) => n + 1);
-    }
-  }, [team.pendingInviteCode]);
 
   // Reset scroll position when switching primary navigation views
   useEffect(() => {
@@ -239,8 +220,8 @@ export default function App() {
   }, [sessions]);
 
   useEffect(() => {
-    saveSavedSurveyRecords(localSurveyRecords);
-  }, [localSurveyRecords]);
+    saveLocalWalkedTracks(localWalkedTracks);
+  }, [localWalkedTracks]);
 
   // Firebase Auth listener
   useEffect(() => {
@@ -264,7 +245,7 @@ export default function App() {
       } else {
         setUserProfile(null);
         setCloudReports([]);
-        setCloudSurveyRecords([]);
+        setCloudWalkedTracks([]);
       }
       setAuthReady(true);
     });
@@ -284,12 +265,12 @@ export default function App() {
       },
     );
 
-    const unsubSurveyRecords = subscribeSurveyRecords(
+    const unsubWalkedTracks = subscribeWalkedTracks(
       firebaseUser.uid,
       isCloudAdmin,
-      (items) => setCloudSurveyRecords(items),
+      (items) => setCloudWalkedTracks(items),
       () => {
-        showToast('調査履歴のクラウド同期中にエラーが発生しました。');
+        showToast('通った道のクラウド同期中にエラーが発生しました。');
       },
     );
 
@@ -321,40 +302,36 @@ export default function App() {
 
     return () => {
       unsubReports();
-      unsubSurveyRecords();
+      unsubWalkedTracks();
     };
   }, [authReady, firebaseUser, userProfile, showToast]);
 
-  // Merge cloud reports, local reports, and live team survey shared reports (deduplicated by id)
+  // Merge cloud reports and local reports (deduplicated by id)
   const reports = useMemo(() => {
-    const base = !isSignedIn
-      ? localReports
-      : (() => {
-          const cloudIds = new Set(cloudReports.map((r) => r.id));
-          return [...cloudReports, ...localReports.filter((r) => !cloudIds.has(r.id))];
-        })();
-    return team.room ? mergeTeamReports(base, team.room.sharedReports) : base;
-  }, [isSignedIn, cloudReports, localReports, team.room]);
+    if (!isSignedIn) return localReports;
+    const cloudIds = new Set(cloudReports.map((r) => r.id));
+    return [...cloudReports, ...localReports.filter((r) => !cloudIds.has(r.id))];
+  }, [isSignedIn, cloudReports, localReports]);
 
-  // Merge cloud and local saved survey records (deduplicated by id, newest first)
-  const savedSurveys = useMemo(() => {
+  // Merge cloud and local walked tracks (deduplicated by id, newest first)
+  const walkedTracks = useMemo(() => {
     const merged = !isSignedIn
-      ? localSurveyRecords
+      ? localWalkedTracks
       : (() => {
-          const cloudIds = new Set(cloudSurveyRecords.map((r) => r.id));
+          const cloudIds = new Set(cloudWalkedTracks.map((t) => t.id));
           return [
-            ...cloudSurveyRecords,
-            ...localSurveyRecords.filter((r) => !cloudIds.has(r.id)),
+            ...cloudWalkedTracks,
+            ...localWalkedTracks.filter((t) => !cloudIds.has(t.id)),
           ];
         })();
-    return [...merged].sort((a, b) => b.conductedAt.localeCompare(a.conductedAt));
-  }, [isSignedIn, cloudSurveyRecords, localSurveyRecords]);
+    return [...merged].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  }, [isSignedIn, cloudWalkedTracks, localWalkedTracks]);
 
   // One-time sync of locally created guest records up to Firestore when the user signs in
   const syncLocalDataToCloud = useCallback(
     async (user: User, profile: UserProfile) => {
       let syncedReports = 0;
-      let syncedSurveys = 0;
+      let syncedTracks = 0;
 
       const unsyncedReports = localReports.filter((r) => r.source !== 'cloud');
       for (const rep of unsyncedReports.slice(0, 50)) {
@@ -382,22 +359,43 @@ export default function App() {
         );
       }
 
-      for (const rec of localSurveyRecords.slice(0, 20)) {
+      const unsyncedTracks = localWalkedTracks.filter((t) => t.source !== 'cloud');
+      const syncedTrackIds = new Set<string>();
+      for (const tr of unsyncedTracks.slice(0, 30)) {
         try {
-          await createCloudSurveyRecord(user.uid, rec);
-          syncedSurveys += 1;
+          await createCloudWalkedTrack(user.uid, {
+            ...tr,
+            userId: user.uid,
+            recorderDisplayName: profile.displayName,
+          });
+          syncedTrackIds.add(tr.id);
+          syncedTracks += 1;
         } catch {
           // Skip already-synced items
         }
       }
+      if (syncedTrackIds.size > 0) {
+        setLocalWalkedTracks((prev) =>
+          prev.map((t) =>
+            syncedTrackIds.has(t.id)
+              ? {
+                  ...t,
+                  userId: user.uid,
+                  recorderDisplayName: profile.displayName,
+                  source: 'cloud',
+                }
+              : t,
+          ),
+        );
+      }
 
-      if (syncedReports > 0 || syncedSurveys > 0) {
+      if (syncedReports > 0 || syncedTracks > 0) {
         showToast(
-          `端末に保存されていたデータ（記録${syncedReports}件・調査履歴${syncedSurveys}件）をクラウドへ同期しました。`,
+          `端末のデータ（ゴミ記録${syncedReports}件・通った道${syncedTracks}件）をクラウドへ同期しました。`,
         );
       }
     },
-    [localReports, localSurveyRecords, showToast],
+    [localReports, localWalkedTracks, showToast],
   );
 
   const handleSignInWithGoogle = useCallback(async () => {
@@ -424,68 +422,92 @@ export default function App() {
     }
   }, [signingIn, showToast, syncLocalDataToCloud]);
 
-  const handleSaveSurveyRecord = useCallback(
-    async (record: SavedSurveyRecord) => {
-      setLocalSurveyRecords((prev) => [
-        record,
-        ...prev.filter((item) => item.id !== record.id),
+  const handleSaveWalkedTrack = useCallback(
+    async (track: WalkedTrack) => {
+      setLocalWalkedTracks((prev) => [
+        track,
+        ...prev.filter((item) => item.id !== track.id),
       ]);
-      if (isSignedIn && firebaseUser) {
+      if (isSignedIn && firebaseUser && userProfile) {
         try {
-          await createCloudSurveyRecord(firebaseUser.uid, record);
-          showToast('調査記録と探究レポートをクラウドに保存しました。');
+          const cloudTrack: WalkedTrack = {
+            ...track,
+            userId: firebaseUser.uid,
+            recorderDisplayName: userProfile.displayName,
+            source: 'cloud',
+          };
+          await createCloudWalkedTrack(firebaseUser.uid, cloudTrack);
+          setLocalWalkedTracks((prev) =>
+            prev.map((item) => (item.id === track.id ? cloudTrack : item)),
+          );
+          showToast(
+            track.visibility === 'shared'
+              ? '通った道をクラウドへ保存・共有しました。'
+              : '通った道をクラウド（自分のみ）に保存しました。',
+          );
           return;
         } catch {
           showToast('クラウド保存に失敗したため、この端末に保存しました。');
           return;
         }
       }
-      showToast('調査記録と探究レポートをこの端末に保存しました。');
+      showToast('通った道をこの端末に保存しました。');
     },
-    [isSignedIn, firebaseUser, showToast],
+    [isSignedIn, firebaseUser, userProfile, showToast],
   );
 
-  const handleUpdateSurveyRecord = useCallback(
-    async (updated: SavedSurveyRecord) => {
-      setLocalSurveyRecords((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item)),
+  const handleUpdateWalkedTrack = useCallback(
+    async (
+      trackId: string,
+      updates: { title?: string; visibility?: WalkedTrackVisibility },
+    ) => {
+      const nowIso = new Date().toISOString();
+      const target = walkedTracks.find((item) => item.id === trackId);
+      setLocalWalkedTracks((prev) =>
+        prev.map((item) =>
+          item.id === trackId ? { ...item, ...updates, updatedAt: nowIso } : item,
+        ),
       );
-      if (isSignedIn && firebaseUser) {
+      if (isSignedIn && firebaseUser && userProfile) {
         try {
-          await updateCloudSurveyRecord(updated.id, {
-            title: updated.title,
-            inquirySummary: updated.inquirySummary,
-          });
-          showToast('探究レポートの編集内容をクラウドに保存しました。');
+          await updateCloudWalkedTrack(trackId, updates);
+          showToast('通った道の情報をクラウドに保存しました。');
           return;
         } catch {
-          // If the doc wasn't created in cloud yet, create it cleanly
-          try {
-            await createCloudSurveyRecord(firebaseUser.uid, updated);
-            showToast('探究レポートをクラウドに保存しました。');
-            return;
-          } catch {
-            showToast('編集内容をこの端末に保存しました。');
-            return;
+          if (target) {
+            try {
+              await createCloudWalkedTrack(firebaseUser.uid, {
+                ...target,
+                ...updates,
+                userId: firebaseUser.uid,
+                recorderDisplayName: userProfile.displayName,
+                updatedAt: nowIso,
+              });
+              showToast('通った道をクラウドに保存しました。');
+              return;
+            } catch {
+              showToast('変更内容をこの端末に保存しました。');
+              return;
+            }
           }
         }
       }
-      showToast('探究レポートの編集内容を保存しました。');
+      showToast('通った道の情報を更新しました。');
     },
-    [isSignedIn, firebaseUser, showToast],
+    [walkedTracks, isSignedIn, firebaseUser, userProfile, showToast],
   );
 
-  const handleDeleteSurveyRecord = useCallback(
-    async (recordId: string) => {
-      setLocalSurveyRecords((prev) => prev.filter((item) => item.id !== recordId));
+  const handleDeleteWalkedTrack = useCallback(
+    async (trackId: string) => {
+      setLocalWalkedTracks((prev) => prev.filter((item) => item.id !== trackId));
       if (isSignedIn && firebaseUser) {
         try {
-          await deleteCloudSurveyRecord(recordId);
+          await deleteCloudWalkedTrack(trackId);
         } catch {
-          // Ignore if record was local-only
+          // Ignore if track was local-only
         }
       }
-      showToast('調査履歴を削除しました。');
+      showToast('通った道の履歴を削除しました。');
     },
     [isSignedIn, firebaseUser, showToast],
   );
@@ -598,10 +620,9 @@ export default function App() {
 
     const newReport: LitterReport = {
       id: reportId,
-      userId: userProfile?.uid ?? (team.room ? team.memberId : 'local-participant'),
+      userId: userProfile?.uid ?? 'local-participant',
       anonymousReporterId: userProfile?.anonymousId ?? 'SURV-LOCAL',
-      reporterDisplayName:
-        userProfile?.displayName ?? team.currentMember?.displayName ?? 'ゲスト調査員',
+      reporterDisplayName: userProfile?.displayName ?? 'ゲスト調査員',
       latitude: data.latitude,
       longitude: data.longitude,
       category: data.category,
@@ -645,10 +666,6 @@ export default function App() {
       }
     } else {
       setLocalReports((prev) => [newReport, ...prev]);
-    }
-
-    if (team.room) {
-      void team.broadcastReport(newReport);
     }
 
     if (options?.continueAfterSubmit) {
@@ -702,10 +719,9 @@ export default function App() {
 
       const newReport: LitterReport = {
         id: reportId,
-        userId: userProfile?.uid ?? (team.room ? team.memberId : 'local-participant'),
+        userId: userProfile?.uid ?? 'local-participant',
         anonymousReporterId: userProfile?.anonymousId ?? 'SURV-LOCAL',
-        reporterDisplayName:
-          userProfile?.displayName ?? team.currentMember?.displayName ?? 'ゲスト調査員',
+        reporterDisplayName: userProfile?.displayName ?? 'ゲスト調査員',
         latitude: item.latitude,
         longitude: item.longitude,
         category: item.category,
@@ -745,9 +761,6 @@ export default function App() {
       }
       if (!savedBatchToCloud && !isSignedIn) {
         // Added in bulk below for guest mode
-      }
-      if (team.room) {
-        void team.broadcastReport(newReport);
       }
       created.push(newReport);
       onProgress?.(i + 1, total);
@@ -1027,7 +1040,7 @@ export default function App() {
             reports={reports}
             areas={areas}
             sessions={sessions}
-            activeTeamRoom={team.room}
+            walkedTracks={walkedTracks}
             onNavigate={(tab) => {
               if (tab !== 'register') setEditingReport(null);
               setActiveTab(tab);
@@ -1035,7 +1048,7 @@ export default function App() {
             onStartSurvey={() => {
               setEditingReport(null);
               setActiveTab('map');
-              setOpenNavigatorSignal((n) => n + 1);
+              setOpenTracksSignal((n) => n + 1);
             }}
             onSelectReport={setSelectedReport}
             onFocusLocationOnMap={handleFocusLocationOnMap}
@@ -1060,11 +1073,11 @@ export default function App() {
               setRegisterInitialLoc({ lat, lng });
               setActiveTab('register');
             }}
-            onQuickSaveReport={async (payload: QuickSurveyLogPayload, surveyPlanId?: string) => {
+            onQuickSaveReport={async (payload: QuickSurveyLogPayload) => {
               let nearestAreaId = areas[0]?.id ?? 'area-default';
               let bestDist = Infinity;
               for (const area of areas) {
-                const d = haversineMeters(
+                const d = haversineWalkMeters(
                   { lat: payload.latitude, lng: payload.longitude },
                   { lat: area.centerLat, lng: area.centerLng },
                 );
@@ -1081,74 +1094,32 @@ export default function App() {
                   areaId: nearestAreaId,
                   observedAt: new Date().toISOString(),
                   cleanupState: 'routine',
-                  surveyPlanId,
                 },
                 undefined,
                 { continueAfterSubmit: true, silentToast: true },
               );
             }}
             onUndoQuickReport={handleUndoReport}
-            onRecordWalkSession={handleAddSurveySession}
-            savedSurveys={savedSurveys}
-            onSaveSurveyRecord={handleSaveSurveyRecord}
-            onUpdateSurveyRecord={handleUpdateSurveyRecord}
-            onDeleteSurveyRecord={handleDeleteSurveyRecord}
+            walkedTracks={walkedTracks}
+            onSaveWalkedTrack={handleSaveWalkedTrack}
+            onUpdateWalkedTrack={handleUpdateWalkedTrack}
+            onDeleteWalkedTrack={handleDeleteWalkedTrack}
+            currentUserId={userProfile?.uid ?? 'local-participant'}
+            currentUserDisplayName={userProfile?.displayName ?? 'ゲスト調査員'}
+            isAdmin={isAdmin}
             isSignedIn={isSignedIn}
             onSignIn={handleSignInWithGoogle}
-            currentUserDisplayName={
-              userProfile?.displayName ??
-              team.currentMember?.displayName ??
-              (team.preferredName || '調査員')
-            }
-            teamRoom={team.room}
-            teamMemberId={team.memberId}
-            preferredTeamName={team.preferredName}
-            pendingInviteCode={team.pendingInviteCode}
-            teamBusy={team.busy}
-            teamError={team.error}
-            openNavigatorSignal={openNavigatorSignal}
-            onCreateTeamRoom={async (plan, name) => {
-              await team.createRoom(plan, name, reports);
-            }}
-            onJoinTeamRoom={async (code, name) => {
-              await team.joinRoom(code, name);
-            }}
-            onLeaveTeamRoom={team.leaveRoom}
-            onTeamSegmentAction={team.sendSegmentAction}
-            onTeamLocationUpdate={team.broadcastLocation}
+            openTracksSignal={openTracksSignal}
           />
         )}
 
         {activeTab === 'register' && (
           <>
-            {team.room ? (
-              <div
-                data-testid="register-team-sync-banner"
-                className="max-w-5xl mx-auto px-3 sm:px-6 pt-4"
-              >
-                <div className="px-3.5 py-2.5 bg-teal-50 border border-teal-200 rounded-xl flex items-center justify-between gap-2 text-xs text-teal-900">
-                  <span className="flex items-center gap-2 min-w-0">
-                    <Users className="w-4 h-4 text-teal-700 shrink-0" />
-                    <span className="truncate">
-                      チーム調査 <strong className="font-mono">{team.room.code}</strong>（
-                      {team.room.members.length}名）に参加中 — 登録内容は仲間のマップへ即時共有されます
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('map')}
-                    className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-800 hover:underline whitespace-nowrap shrink-0"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    調査へ戻る
-                  </button>
-                </div>
-              </div>
-            ) : registerInitialLoc && !editingReport ? (
+            {registerInitialLoc && !editingReport ? (
               <div className="max-w-5xl mx-auto px-3 sm:px-6 pt-4">
                 <div className="px-3.5 py-2 bg-slate-100 border border-slate-200 rounded-xl flex items-center justify-between gap-2 text-xs text-slate-700">
                   <span className="truncate tabular-nums">
-                    調査マップから地点を指定中（{registerInitialLoc.lat.toFixed(4)},{' '}
+                    マップから地点を指定中（{registerInitialLoc.lat.toFixed(4)},{' '}
                     {registerInitialLoc.lng.toFixed(4)}）
                   </span>
                   <button
@@ -1157,7 +1128,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-800 hover:underline whitespace-nowrap shrink-0"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
-                    調査へ戻る
+                    マップへ戻る
                   </button>
                 </div>
               </div>

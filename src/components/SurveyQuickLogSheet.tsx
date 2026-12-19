@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
 import {
   AlertTriangle,
   Camera,
@@ -8,6 +9,7 @@ import {
   Images,
   Loader2,
   LocateFixed,
+  Map as MapIcon,
   MapPin,
   RefreshCw,
   Save,
@@ -35,7 +37,15 @@ import { compressSurveyPhoto } from '../utils/imageCompressor';
 import { classifyLitterPhotoBlob } from '../utils/aiClassifyClient';
 import type { LitterAiClassification } from '../utils/aiLitterDecision';
 import type { LatLngPoint, RoadSegment } from '../utils/surveyCoveragePlanner';
+import {
+  acquirePreciseGpsPosition,
+  classifyLocationPrecision,
+  formatLocationAccuracyLabel,
+  type ReportLocationSource,
+} from '../utils/preciseLocation';
 import { CategoryIcon, MicroSpotIcon } from './CategoryIcon';
+
+export type QuickLogLocationOrigin = 'gps' | 'map_tap' | 'map_center';
 
 export interface QuickSurveyLogPayload {
   latitude: number;
@@ -60,6 +70,8 @@ export interface QuickSurveyLogPayload {
 interface SurveyQuickLogSheetProps {
   open: boolean;
   location: LatLngPoint;
+  locationOrigin?: QuickLogLocationOrigin;
+  initialAccuracyMeters?: number | null;
   linkedSegment: RoadSegment | null;
   onClose: () => void;
   onSubmit: (payload: QuickSurveyLogPayload) => Promise<void>;
@@ -87,14 +99,23 @@ const TOP_SPOTS: MicroSpotType[] = [
 export function SurveyQuickLogSheet({
   open,
   location,
+  locationOrigin = 'map_tap',
+  initialAccuracyMeters = null,
   linkedSegment,
   onClose,
   onSubmit,
   onOpenFullRegister,
 }: SurveyQuickLogSheetProps) {
   const [activeLoc, setActiveLoc] = useState<LatLngPoint>(location);
+  const [locationSource, setLocationSource] = useState<ReportLocationSource>(
+    locationOrigin === 'map_tap' ? 'manual' : locationOrigin === 'gps' ? 'gps' : 'default',
+  );
+  const [accuracyMeters, setAccuracyMeters] = useState<number | null>(
+    locationOrigin === 'gps' ? initialAccuracyMeters : null,
+  );
   const [locatingGps, setLocatingGps] = useState(false);
   const [gpsStatusNote, setGpsStatusNote] = useState<string | null>(null);
+  const [showMiniMap, setShowMiniMap] = useState(false);
 
   const [category, setCategory] = useState<LitterCategory | ''>('pet_bottle');
   const [spotType, setSpotType] = useState<MicroSpotType>('roadside');
@@ -129,26 +150,217 @@ export function SurveyQuickLogSheet({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const gpsAbortRef = useRef<AbortController | null>(null);
+  const userLockedLocationRef = useRef(false);
 
-  useEffect(() => {
-    setActiveLoc(location);
-    setGpsStatusNote(null);
-  }, [location.lat, location.lng]);
+  // Inline zoom-18 fine-tuning mini-map refs
+  const miniMapContainerRef = useRef<HTMLDivElement | null>(null);
+  const miniMapRef = useRef<L.Map | null>(null);
+  const miniPinRef = useRef<L.Marker | null>(null);
+  const miniAccuracyCircleRef = useRef<L.Circle | null>(null);
+
+  const runPreciseGps = useCallback((options?: { background?: boolean }) => {
+    const background = options?.background ?? false;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      if (!background) {
+        setGpsStatusNote('この端末ではGPS取得に対応していません。地図でピンを合わせてください。');
+        setShowMiniMap(true);
+      }
+      return;
+    }
+
+    gpsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    gpsAbortRef.current = ctrl;
+    setLocatingGps(true);
+    if (!background) {
+      setGpsStatusNote('現在地を高精度測位中…');
+    }
+
+    void acquirePreciseGpsPosition({
+      targetAccuracyMeters: 12,
+      maxWaitMs: 6500,
+      signal: ctrl.signal,
+      onProgress: (progress) => {
+        if (ctrl.signal.aborted || (background && userLockedLocationRef.current)) return;
+        setActiveLoc({ lat: progress.lat, lng: progress.lng });
+        setLocationSource('gps');
+        setAccuracyMeters(progress.accuracyMeters);
+        setGpsStatusNote(`現在地を測位中（±${progress.accuracyMeters}m）…`);
+      },
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted || (background && userLockedLocationRef.current)) return;
+        setActiveLoc({ lat: res.lat, lng: res.lng });
+        setLocationSource('gps');
+        setAccuracyMeters(res.accuracyMeters);
+        setGpsStatusNote(null);
+        setLocatingGps(false);
+        if (res.quality === 'low') {
+          setShowMiniMap(true);
+        }
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setLocatingGps(false);
+        if (!background) {
+          setGpsStatusNote(
+            err instanceof Error
+              ? `${err.message}。地図でピンを合わせてください。`
+              : '現在地を取得できませんでした。地図でピンを合わせてください。',
+          );
+          setShowMiniMap(true);
+        } else {
+          setGpsStatusNote(null);
+        }
+      });
+  }, []);
 
   useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
+      gpsAbortRef.current?.abort();
+      setLocatingGps(false);
       setSavedBurstCount(0);
+      setShowMiniMap(false);
+      userLockedLocationRef.current = false;
       return;
     }
+
     setValidationError(null);
-  }, [open]);
+    setActiveLoc(location);
+    setGpsStatusNote(null);
+    userLockedLocationRef.current = locationOrigin === 'map_tap';
+
+    if (locationOrigin === 'map_tap') {
+      setLocationSource('manual');
+      setAccuracyMeters(null);
+    } else if (locationOrigin === 'gps') {
+      setLocationSource('gps');
+      setAccuracyMeters(initialAccuracyMeters);
+      if (initialAccuracyMeters == null || initialAccuracyMeters > 25) {
+        runPreciseGps({ background: true });
+      }
+    } else {
+      setLocationSource('default');
+      setAccuracyMeters(null);
+      runPreciseGps({ background: true });
+    }
+  }, [open, location.lat, location.lng, locationOrigin, initialAccuracyMeters, runPreciseGps]);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      gpsAbortRef.current?.abort();
     };
   }, []);
+
+  // Mount & sync high-zoom (z=18) fine-tuning mini-map when toggled open
+  useEffect(() => {
+    if (!open || !showMiniMap || !miniMapContainerRef.current) return;
+    const container = miniMapContainerRef.current;
+
+    const map = L.map(container, {
+      center: [activeLoc.lat, activeLoc.lng],
+      zoom: 18,
+      maxZoom: 19,
+      zoomControl: true,
+      attributionControl: false,
+    });
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      crossOrigin: 'anonymous',
+    }).addTo(map);
+
+    const pinIcon = L.divIcon({
+      className: 'quick-log-precision-pin',
+      html: `<div style="width:28px;height:28px;border-radius:9999px;background:#0F766E;border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.38);display:flex;align-items:center;justify-content:center;"><div style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;"></div></div>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14],
+    });
+
+    const marker = L.marker([activeLoc.lat, activeLoc.lng], {
+      icon: pinIcon,
+      draggable: true,
+    }).addTo(map);
+
+    const commitManualPoint = (lat: number, lng: number) => {
+      gpsAbortRef.current?.abort();
+      setLocatingGps(false);
+      userLockedLocationRef.current = true;
+      setActiveLoc({
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+      });
+      setLocationSource('manual');
+      setAccuracyMeters(null);
+      setGpsStatusNote(null);
+    };
+
+    marker.on('dragend', () => {
+      const p = marker.getLatLng();
+      commitManualPoint(p.lat, p.lng);
+    });
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      marker.setLatLng(e.latlng);
+      commitManualPoint(e.latlng.lat, e.latlng.lng);
+    });
+
+    miniMapRef.current = map;
+    miniPinRef.current = marker;
+
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(container);
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+      miniAccuracyCircleRef.current = null;
+      miniPinRef.current = null;
+      miniMapRef.current = null;
+      map.remove();
+    };
+  }, [open, showMiniMap]);
+
+  // Keep mini-map pin and GPS accuracy circle synchronized with activeLoc / accuracyMeters
+  useEffect(() => {
+    const map = miniMapRef.current;
+    const marker = miniPinRef.current;
+    if (!map || !marker) return;
+
+    marker.setLatLng([activeLoc.lat, activeLoc.lng]);
+    if (locationSource !== 'manual') {
+      map.panTo([activeLoc.lat, activeLoc.lng], { animate: false });
+    }
+
+    if (miniAccuracyCircleRef.current) {
+      miniAccuracyCircleRef.current.remove();
+      miniAccuracyCircleRef.current = null;
+    }
+
+    if (
+      locationSource !== 'manual' &&
+      typeof accuracyMeters === 'number' &&
+      Number.isFinite(accuracyMeters) &&
+      accuracyMeters > 0
+    ) {
+      miniAccuracyCircleRef.current = L.circle([activeLoc.lat, activeLoc.lng], {
+        radius: Math.min(accuracyMeters, 500),
+        color: accuracyMeters <= 15 ? '#0F766E' : accuracyMeters <= 40 ? '#0284C7' : '#D97706',
+        fillColor: accuracyMeters <= 15 ? '#14B8A6' : accuracyMeters <= 40 ? '#38BDF8' : '#F59E0B',
+        fillOpacity: 0.14,
+        weight: 1.5,
+        dashArray: '4 4',
+        interactive: false,
+      }).addTo(map);
+    }
+  }, [activeLoc.lat, activeLoc.lng, accuracyMeters, locationSource, showMiniMap]);
 
   if (!open) return null;
 
@@ -161,24 +373,8 @@ export function SurveyQuickLogSheet({
     : TOP_SPOTS.map((id) => MICRO_SPOT_META[id]);
 
   const handleRefreshGps = () => {
-    if (!navigator.geolocation || locatingGps) return;
-    setLocatingGps(true);
-    setGpsStatusNote(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setActiveLoc({
-          lat: Number(pos.coords.latitude.toFixed(6)),
-          lng: Number(pos.coords.longitude.toFixed(6)),
-        });
-        setGpsStatusNote(`現在地更新（±${Math.round(pos.coords.accuracy)}m）`);
-        setLocatingGps(false);
-      },
-      () => {
-        setGpsStatusNote('現在地を取得できませんでした');
-        setLocatingGps(false);
-      },
-      { enableHighAccuracy: true, timeout: 7000 },
-    );
+    userLockedLocationRef.current = false;
+    runPreciseGps({ background: false });
   };
 
   const toggleContextTag = (tag: SurveyContextTagId) => {
@@ -238,7 +434,10 @@ export function SurveyQuickLogSheet({
     }
   };
 
-  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    origin: 'camera' | 'gallery',
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
     abortRef.current?.abort();
@@ -255,11 +454,20 @@ export function SurveyQuickLogSheet({
       setPhotoBlob(compressed.blob);
       setPhotoPreviewUrl(compressed.previewUrl);
       if (compressed.exifLocation) {
+        gpsAbortRef.current?.abort();
+        setLocatingGps(false);
+        userLockedLocationRef.current = true;
         setActiveLoc({
           lat: Number(compressed.exifLocation.lat.toFixed(6)),
           lng: Number(compressed.exifLocation.lng.toFixed(6)),
         });
-        setGpsStatusNote('写真の撮影位置を反映');
+        setLocationSource('exif');
+        setAccuracyMeters(compressed.exifLocation.accuracyMeters ?? null);
+        setGpsStatusNote(null);
+      } else if (origin === 'camera' && locationSource !== 'manual') {
+        // Mobile browsers often strip EXIF from in-app camera photos; lock onto live GPS instead
+        userLockedLocationRef.current = false;
+        runPreciseGps({ background: true });
       }
       await runClassification(compressed.blob, ctrl);
     } catch (err) {
@@ -307,8 +515,8 @@ export function SurveyQuickLogSheet({
     try {
       const spotMeta = MICRO_SPOT_META[spotType];
       await onSubmit({
-        latitude: activeLoc.lat,
-        longitude: activeLoc.lng,
+        latitude: Number(activeLoc.lat.toFixed(6)),
+        longitude: Number(activeLoc.lng.toFixed(6)),
         category,
         spotType,
         quantityLevel,
@@ -338,6 +546,10 @@ export function SurveyQuickLogSheet({
       clearPhoto();
       if (keepOpenAfterSave) {
         setSavedBurstCount((c) => c + 1);
+        if (locationSource !== 'manual') {
+          userLockedLocationRef.current = false;
+          runPreciseGps({ background: true });
+        }
       } else {
         onClose();
       }
@@ -347,6 +559,13 @@ export function SurveyQuickLogSheet({
   };
 
   const detailCount = contextTags.length + (comment.trim() ? 1 : 0);
+  const precisionQuality = classifyLocationPrecision(accuracyMeters);
+  const needsPrecisionAttention =
+    !locatingGps &&
+    (locationSource === 'default' || (locationSource === 'gps' && precisionQuality === 'low'));
+  const locationLabel = gpsStatusNote
+    ? gpsStatusNote
+    : formatLocationAccuracyLabel(accuracyMeters, locationSource);
 
   return (
     <div
@@ -367,60 +586,121 @@ export function SurveyQuickLogSheet({
         </div>
 
         {/* Sheet Header */}
-        <div className="px-4 sm:px-5 py-2.5 sm:py-3 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-slate-900 truncate">その場でゴミを記録</h2>
-              {savedBurstCount > 0 && (
-                <span className="text-[11px] font-bold text-teal-700 tabular-nums whitespace-nowrap">
-                  {savedBurstCount}件記録済
+        <div className="px-4 sm:px-5 py-2.5 sm:py-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900 truncate">その場でゴミを記録</h2>
+                {savedBurstCount > 0 && (
+                  <span className="text-[11px] font-bold text-teal-700 tabular-nums whitespace-nowrap">
+                    {savedBurstCount}件記録済
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] truncate tabular-nums mt-0.5 flex items-center gap-1">
+                {locatingGps ? (
+                  <Loader2 className="w-3 h-3 text-teal-700 animate-spin shrink-0" />
+                ) : (
+                  <MapPin
+                    className={`w-3 h-3 shrink-0 ${
+                      needsPrecisionAttention ? 'text-amber-600' : 'text-teal-700'
+                    }`}
+                  />
+                )}
+                <span
+                  className={`truncate font-medium ${
+                    needsPrecisionAttention ? 'text-amber-800' : 'text-slate-600'
+                  }`}
+                >
+                  {locationLabel}
+                  {linkedSegment ? ` · ${linkedSegment.name}` : ''}
                 </span>
-              )}
+              </div>
             </div>
-            <div className="text-[11px] text-slate-500 truncate tabular-nums mt-0.5 flex items-center gap-1">
-              <MapPin className="w-3 h-3 text-teal-700 shrink-0" />
-              <span className="truncate">
-                {gpsStatusNote
-                  ? gpsStatusNote
-                  : linkedSegment
-                    ? `${linkedSegment.name}`
-                    : `${activeLoc.lat.toFixed(5)}, ${activeLoc.lng.toFixed(5)}`}
-              </span>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleRefreshGps}
+                disabled={locatingGps}
+                aria-label="現在地を高精度再取得"
+                title="現在地を高精度で再取得"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 transition-transform disabled:opacity-50"
+              >
+                {locatingGps ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <LocateFixed className="w-4 h-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="quick-log-toggle-minimap"
+                onClick={() => setShowMiniMap((v) => !v)}
+                aria-expanded={showMiniMap}
+                className={`inline-flex items-center gap-1 px-2.5 min-h-[44px] text-xs font-semibold rounded-xl border transition-colors whitespace-nowrap ${
+                  showMiniMap
+                    ? 'bg-slate-900 border-slate-900 text-white'
+                    : needsPrecisionAttention
+                      ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <MapIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>{showMiniMap ? '閉じる' : '微調整'}</span>
+              </button>
+              {onOpenFullRegister && (
+                <button
+                  type="button"
+                  onClick={onOpenFullRegister}
+                  className="px-2 min-h-[44px] text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl whitespace-nowrap"
+                >
+                  一括へ
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="クイック記録を閉じる"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={handleRefreshGps}
-              disabled={locatingGps}
-              aria-label="現在地を再取得"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 transition-transform disabled:opacity-50"
-            >
-              {locatingGps ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <LocateFixed className="w-4 h-4" />
-              )}
-            </button>
-            {onOpenFullRegister && (
+          {needsPrecisionAttention && !showMiniMap && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+              <span className="leading-snug">
+                {locationSource === 'default'
+                  ? '地図の中心が仮設定されています。ピンを現場に合わせると正確です。'
+                  : 'GPS誤差が大きめです。地図をタップして正確な位置へ微調整できます。'}
+              </span>
               <button
                 type="button"
-                onClick={onOpenFullRegister}
-                className="px-2.5 min-h-[44px] text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl whitespace-nowrap"
+                onClick={() => setShowMiniMap(true)}
+                className="font-bold text-amber-950 underline shrink-0 whitespace-nowrap py-1"
               >
-                一括へ
+                ピンを合わせる
               </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="クイック記録を閉じる"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+            </div>
+          )}
+
+          {showMiniMap && (
+            <div className="space-y-1.5 pt-0.5">
+              <div
+                ref={miniMapContainerRef}
+                data-testid="quick-log-minimap"
+                className="w-full h-[180px] rounded-xl overflow-hidden border border-slate-200 bg-slate-100"
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>地図をタップまたはピンをドラッグして現場に合わせられます</span>
+                <span className="tabular-nums font-mono text-slate-600 shrink-0">
+                  {activeLoc.lat.toFixed(5)}, {activeLoc.lng.toFixed(5)}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Scrollable Body (Optimized so Photo + Category + Spot + Quantity fit cleanly in 1 phone screen) */}
@@ -433,7 +713,7 @@ export function SurveyQuickLogSheet({
               type="file"
               accept="image/*"
               capture="environment"
-              onChange={(e) => void handlePhotoSelected(e)}
+              onChange={(e) => void handlePhotoSelected(e, 'camera')}
               className="sr-only"
             />
             <input
@@ -441,7 +721,7 @@ export function SurveyQuickLogSheet({
               id="quick-log-gallery-input"
               type="file"
               accept="image/*"
-              onChange={(e) => void handlePhotoSelected(e)}
+              onChange={(e) => void handlePhotoSelected(e, 'gallery')}
               className="sr-only"
             />
             {photoPreviewUrl ? (

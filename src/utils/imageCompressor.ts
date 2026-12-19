@@ -7,7 +7,7 @@ export interface CompressedImageResult {
   width: number;
   height: number;
   sizeKb: number;
-  exifLocation?: { lat: number; lng: number };
+  exifLocation?: { lat: number; lng: number; accuracyMeters?: number };
   exifCapturedAt?: string;
 }
 
@@ -104,18 +104,27 @@ export async function compressSurveyPhoto(
   await yieldToMainThread();
 
   // Extract optional GPS & capture timestamp BEFORE Canvas drawing strips EXIF metadata
-  let exifLocation: { lat: number; lng: number } | undefined;
+  let exifLocation: { lat: number; lng: number; accuracyMeters?: number } | undefined;
   let exifCapturedAt: string | undefined;
-  if (
+  const lowerName = (file.name || '').toLowerCase();
+  const isJpegLike =
     file.type === 'image/jpeg' ||
-    file.name.toLowerCase().endsWith('.jpg') ||
-    file.name.toLowerCase().endsWith('.jpeg')
-  ) {
+    file.type === 'image/jpg' ||
+    lowerName.endsWith('.jpg') ||
+    lowerName.endsWith('.jpeg') ||
+    !file.type ||
+    file.type === 'application/octet-stream';
+  if (isJpegLike) {
     try {
-      const headerSlice = await file.slice(0, 131072).arrayBuffer();
+      // Read up to 512KB so modern iPhone/Android JPEGs with ICC/XMP/GainMap headers before APP1 still extract EXIF GPS
+      const headerSlice = await file.slice(0, 524288).arrayBuffer();
       const exif = extractExifFromJpegBuffer(headerSlice);
       if (exif?.latitude !== undefined && exif?.longitude !== undefined) {
-        exifLocation = { lat: exif.latitude, lng: exif.longitude };
+        exifLocation = {
+          lat: exif.latitude,
+          lng: exif.longitude,
+          accuracyMeters: exif.accuracyMeters,
+        };
       }
       if (exif?.capturedAtIso) {
         exifCapturedAt = exif.capturedAtIso;

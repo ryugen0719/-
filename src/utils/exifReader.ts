@@ -1,6 +1,7 @@
 export interface ExtractedExifMetadata {
   latitude?: number;
   longitude?: number;
+  accuracyMeters?: number;
   capturedAtIso?: string;
 }
 
@@ -185,6 +186,15 @@ export function extractExifFromJpegBuffer(buffer: ArrayBuffer): ExtractedExifMet
                 ) {
                   result.latitude = lat;
                   result.longitude = lng;
+
+                  // Optional EXIF GPSHPositioningError (tag 0x001F, rational meters — written by iOS/Android)
+                  const hErrEntry = gpsIfd.get(0x001f);
+                  if (hErrEntry) {
+                    const hErr = readRational(view, hErrEntry.valueOffset, littleEndian);
+                    if (hErr !== null && Number.isFinite(hErr) && hErr > 0 && hErr <= 5000) {
+                      result.accuracyMeters = Math.round(hErr * 10) / 10;
+                    }
+                  }
                 }
               }
             }

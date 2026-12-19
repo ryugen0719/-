@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Edit3,
+  Loader2,
   LocateFixed,
   MapPin,
   Minus,
@@ -52,6 +53,12 @@ import {
 import { compressSurveyPhoto } from '../utils/imageCompressor';
 import { classifyLitterPhotoBlob } from '../utils/aiClassifyClient';
 import type { LitterAiClassification } from '../utils/aiLitterDecision';
+import {
+  acquirePreciseGpsPosition,
+  classifyLocationPrecision,
+  formatLocationAccuracyLabel,
+  type ReportLocationSource,
+} from '../utils/preciseLocation';
 import {
   AiClassificationPanel,
   type AiPhotoPhase,
@@ -171,6 +178,10 @@ export function RegisterReportView({
 
   const [latitude, setLatitude] = useState<number>(defaultLat);
   const [longitude, setLongitude] = useState<number>(defaultLng);
+  const [locationSource, setLocationSource] = useState<ReportLocationSource>(
+    editingReport || initialLocation ? 'manual' : 'default',
+  );
+  const [locationAccuracyMeters, setLocationAccuracyMeters] = useState<number | null>(null);
   const [showMapPicker, setShowMapPicker] = useState<boolean>(
     Boolean(editingReport || initialLocation),
   );
@@ -245,7 +256,10 @@ export function RegisterReportView({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
+  const accuracyCircleRef = useRef<L.Circle | null>(null);
   const classifyAbortRef = useRef<AbortController | null>(null);
+  const gpsAbortRef = useRef<AbortController | null>(null);
+  const userLockedLocationRef = useRef<boolean>(Boolean(editingReport || initialLocation));
   const spotSectionRef = useRef<HTMLDivElement | null>(null);
   const categorySectionRef = useRef<HTMLDivElement | null>(null);
   const quantitySectionRef = useRef<HTMLDivElement | null>(null);
@@ -254,28 +268,72 @@ export function RegisterReportView({
   useEffect(() => {
     return () => {
       classifyAbortRef.current?.abort();
+      gpsAbortRef.current?.abort();
     };
   }, []);
 
-  // Auto-acquire GPS once when opening manual mode without a preset coordinate
-  useEffect(() => {
-    if (registerMode !== 'manual' || editingReport || initialLocation || !navigator.geolocation) {
+  const acquireManualGps = useCallback((options?: { background?: boolean }) => {
+    const background = options?.background ?? false;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      if (!background) {
+        setLocationMessage('GPS非対応のため地図から指定してください');
+        setShowMapPicker(true);
+      }
       return;
     }
+    gpsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    gpsAbortRef.current = ctrl;
     setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLatitude(Number(pos.coords.latitude.toFixed(6)));
-        setLongitude(Number(pos.coords.longitude.toFixed(6)));
-        setLocationMessage(`現在地（約${Math.round(pos.coords.accuracy)}m）`);
-        setLocating(false);
+    if (!background) {
+      setLocationMessage('現在地を高精度測位中…');
+    }
+    void acquirePreciseGpsPosition({
+      targetAccuracyMeters: 12,
+      maxWaitMs: 6500,
+      signal: ctrl.signal,
+      onProgress: (progress) => {
+        if (ctrl.signal.aborted || (background && userLockedLocationRef.current)) return;
+        setLatitude(progress.lat);
+        setLongitude(progress.lng);
+        setLocationSource('gps');
+        setLocationAccuracyMeters(progress.accuracyMeters);
+        setLocationMessage(`現在地を測位中（±${progress.accuracyMeters}m）…`);
       },
-      () => {
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted || (background && userLockedLocationRef.current)) return;
+        setLatitude(res.lat);
+        setLongitude(res.lng);
+        setLocationSource('gps');
+        setLocationAccuracyMeters(res.accuracyMeters);
+        setLocationMessage(null);
         setLocating(false);
-      },
-      { enableHighAccuracy: true, timeout: 6000 },
-    );
-  }, [registerMode, editingReport, initialLocation]);
+        if (res.quality === 'low') {
+          setShowMapPicker(true);
+        }
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setLocating(false);
+        if (!background) {
+          setLocationMessage(
+            err instanceof Error ? err.message : '現在地を取得できませんでした',
+          );
+          setShowMapPicker(true);
+        } else {
+          setLocationMessage(null);
+        }
+      });
+  }, []);
+
+  // Auto-acquire high-precision GPS once when opening manual mode without a preset coordinate
+  useEffect(() => {
+    if (registerMode !== 'manual' || editingReport || initialLocation) {
+      return;
+    }
+    acquireManualGps({ background: true });
+  }, [registerMode, editingReport, initialLocation, acquireManualGps]);
 
   useEffect(() => {
     if (areaTouchedManually) return;
@@ -288,16 +346,19 @@ export function RegisterReportView({
   useEffect(() => {
     if (!showMapPicker || !mapContainerRef.current) return;
     if (mapRef.current) return;
+    const container = mapContainerRef.current;
 
-    const map = L.map(mapContainerRef.current, {
+    const map = L.map(container, {
       center: [latitude, longitude],
-      zoom: 16,
+      zoom: 18,
+      maxZoom: 19,
       zoomAnimation: false,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
       maxZoom: 19,
+      crossOrigin: 'anonymous',
     }).addTo(map);
 
     const pinIcon = L.divIcon({
@@ -312,26 +373,44 @@ export function RegisterReportView({
       icon: pinIcon,
     }).addTo(map);
 
+    const commitManual = (lat: number, lng: number) => {
+      gpsAbortRef.current?.abort();
+      setLocating(false);
+      userLockedLocationRef.current = true;
+      setLatitude(Number(lat.toFixed(6)));
+      setLongitude(Number(lng.toFixed(6)));
+      setLocationSource('manual');
+      setLocationAccuracyMeters(null);
+      setLocationMessage(null);
+    };
+
     marker.on('dragend', () => {
       const pos = marker.getLatLng();
-      setLatitude(Number(pos.lat.toFixed(6)));
-      setLongitude(Number(pos.lng.toFixed(6)));
-      setLocationMessage('地図で地点を更新しました');
+      commitManual(pos.lat, pos.lng);
     });
 
     map.on('click', (e: L.LeafletMouseEvent) => {
       const nextLat = Number(e.latlng.lat.toFixed(6));
       const nextLng = Number(e.latlng.lng.toFixed(6));
       marker.setLatLng([nextLat, nextLng]);
-      setLatitude(nextLat);
-      setLongitude(nextLng);
-      setLocationMessage('地図で地点を更新しました');
+      commitManual(nextLat, nextLng);
     });
 
     mapRef.current = map;
     markerRef.current = marker;
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(container);
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+
     return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+      accuracyCircleRef.current = null;
       map.stop();
       map.off();
       map.remove();
@@ -342,11 +421,44 @@ export function RegisterReportView({
   }, [showMapPicker]);
 
   useEffect(() => {
-    if (mapRef.current && markerRef.current) {
-      markerRef.current.setLatLng([latitude, longitude]);
-      mapRef.current.setView([latitude, longitude], mapRef.current.getZoom(), { animate: false });
+    const map = mapRef.current;
+    const marker = markerRef.current;
+    if (!map || !marker) return;
+    marker.setLatLng([latitude, longitude]);
+    if (locationSource !== 'manual') {
+      map.setView([latitude, longitude], map.getZoom(), { animate: false });
     }
-  }, [latitude, longitude]);
+    if (accuracyCircleRef.current) {
+      accuracyCircleRef.current.remove();
+      accuracyCircleRef.current = null;
+    }
+    if (
+      locationSource !== 'manual' &&
+      typeof locationAccuracyMeters === 'number' &&
+      Number.isFinite(locationAccuracyMeters) &&
+      locationAccuracyMeters > 0
+    ) {
+      accuracyCircleRef.current = L.circle([latitude, longitude], {
+        radius: Math.min(locationAccuracyMeters, 500),
+        color:
+          locationAccuracyMeters <= 15
+            ? '#0F766E'
+            : locationAccuracyMeters <= 40
+              ? '#0284C7'
+              : '#D97706',
+        fillColor:
+          locationAccuracyMeters <= 15
+            ? '#14B8A6'
+            : locationAccuracyMeters <= 40
+              ? '#38BDF8'
+              : '#F59E0B',
+        fillOpacity: 0.14,
+        weight: 1.5,
+        dashArray: '4 4',
+        interactive: false,
+      }).addTo(map);
+    }
+  }, [latitude, longitude, locationAccuracyMeters, locationSource, showMapPicker]);
 
   const observedAtIso = useMemo(() => {
     if (!observedAtLocal) return new Date().toISOString();
@@ -367,27 +479,8 @@ export function RegisterReportView({
   }, [latitude, longitude, category, observedAtIso, existingReports, editingReport?.id]);
 
   const handleGetGps = () => {
-    if (!navigator.geolocation) {
-      setLocationMessage('GPS非対応のため地図から指定してください');
-      setShowMapPicker(true);
-      return;
-    }
-    setLocating(true);
-    setLocationMessage(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLatitude(Number(pos.coords.latitude.toFixed(6)));
-        setLongitude(Number(pos.coords.longitude.toFixed(6)));
-        setLocating(false);
-        setLocationMessage(`現在地を取得しました（約${Math.round(pos.coords.accuracy)}m）`);
-      },
-      () => {
-        setLocating(false);
-        setLocationMessage('現在地を取得できませんでした');
-        setShowMapPicker(true);
-      },
-      { enableHighAccuracy: true, timeout: 8000 },
-    );
+    userLockedLocationRef.current = false;
+    acquireManualGps({ background: false });
   };
 
   const markOverridden = (field: AiReviewableField) => {
@@ -490,9 +583,14 @@ export function RegisterReportView({
       setPhotoPreviewUrl(compressed.previewUrl);
       setExistingImageUrl(undefined);
       if (compressed.exifLocation) {
+        gpsAbortRef.current?.abort();
+        setLocating(false);
+        userLockedLocationRef.current = true;
         setLatitude(Number(compressed.exifLocation.lat.toFixed(6)));
         setLongitude(Number(compressed.exifLocation.lng.toFixed(6)));
-        setLocationMessage('写真の撮影位置を反映しました');
+        setLocationSource('exif');
+        setLocationAccuracyMeters(compressed.exifLocation.accuracyMeters ?? null);
+        setLocationMessage(null);
       }
       if (compressed.exifCapturedAt) {
         setObservedAtLocal(toDatetimeLocalValue(compressed.exifCapturedAt));
@@ -621,6 +719,10 @@ export function RegisterReportView({
         setHasFence(undefined);
         setObservedAtLocal(toDatetimeLocalValue(new Date().toISOString()));
         handleClearPhoto();
+        if (locationSource !== 'manual') {
+          userLockedLocationRef.current = false;
+          acquireManualGps({ background: true });
+        }
       }
     } finally {
       setSubmitting(false);
@@ -796,9 +898,24 @@ export function RegisterReportView({
                   <div className="font-semibold text-slate-900 truncate">
                     {areas.find((a) => a.id === areaId)?.name ?? '調査エリア'}
                   </div>
-                  <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {latitude.toFixed(5)}, {longitude.toFixed(5)}
-                    {locationMessage ? ` · ${locationMessage}` : ''}
+                  <div
+                    className={`text-[11px] tabular-nums mt-0.5 truncate flex items-center gap-1 ${
+                      !locating &&
+                      (locationSource === 'default' ||
+                        (locationSource === 'gps' &&
+                          classifyLocationPrecision(locationAccuracyMeters) === 'low'))
+                        ? 'text-amber-800 font-medium'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {locating && <Loader2 className="w-3 h-3 animate-spin text-teal-700 shrink-0" />}
+                    <span className="truncate">
+                      {locationMessage ??
+                        formatLocationAccuracyLabel(locationAccuracyMeters, locationSource)}
+                    </span>
+                    <span className="hidden sm:inline text-slate-400">
+                      · {latitude.toFixed(5)}, {longitude.toFixed(5)}
+                    </span>
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -808,8 +925,12 @@ export function RegisterReportView({
                     disabled={locating}
                     className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
                   >
-                    <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>{locating ? '取得中…' : '現在地'}</span>
+                    {locating ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                    ) : (
+                      <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{locating ? '測位中…' : '現在地'}</span>
                   </button>
                   <button
                     type="button"
@@ -822,15 +943,39 @@ export function RegisterReportView({
                 </div>
               </div>
 
+              {!locating &&
+                !showMapPicker &&
+                (locationSource === 'default' ||
+                  (locationSource === 'gps' &&
+                    classifyLocationPrecision(locationAccuracyMeters) === 'low')) && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    <span>
+                      {locationSource === 'default'
+                        ? '仮の基準位置が設定されています。「現在地」または地図タップで現場に合わせると正確です。'
+                        : 'GPS誤差が大きめです。地図でピンを現場に合わせると正確です。'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowMapPicker(true)}
+                      className="font-bold text-amber-950 underline shrink-0 whitespace-nowrap"
+                    >
+                      ピンを合わせる
+                    </button>
+                  </div>
+                )}
+
               {showMapPicker && (
                 <div>
                   <div
                     ref={mapContainerRef}
-                    className="w-full h-52 rounded-xl overflow-hidden border border-slate-200 z-0"
+                    className="w-full h-56 rounded-xl overflow-hidden border border-slate-200 z-0"
                   />
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    地図をタップまたはピンを動かして位置を調整できます。
-                  </p>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 mt-1">
+                    <span>地図をタップまたはピンをドラッグしてゴミの正確な位置に合わせられます。</span>
+                    <span className="tabular-nums font-mono shrink-0">
+                      {latitude.toFixed(5)}, {longitude.toFixed(5)}
+                    </span>
+                  </div>
                 </div>
               )}
               {submitErrors.location && (

@@ -70,6 +70,27 @@
   border: none;
 }
 
+.live-survey-marker-icon {
+  background: transparent;
+  border: none;
+}
+
+@keyframes liveSurveyRipple {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.85;
+  }
+  75%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.live-survey-ripple {
+  animation: liveSurveyRipple 2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

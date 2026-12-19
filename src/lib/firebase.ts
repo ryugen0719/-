@@ -38,9 +38,15 @@ import type { InquirySummaryDraft, SavedSurveyRecord } from '../utils/surveyInqu
 import {
   flattenStrokesForFirestore,
   hydrateStrokesFromFirestore,
+  roundCoord,
   type SerializedWalkedPoint,
+  type WalkedLatLng,
   type WalkedTrack,
 } from '../utils/walkedTracks';
+import {
+  MAX_ACTIVE_SURVEY_TRAIL_POINTS,
+  type ActiveSurveyPresence,
+} from '../utils/surveyOverlap';
 import { generateAnonymousId } from '../utils/litterAnalytics';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -1012,6 +1018,116 @@ export async function deleteCloudWalkedTrack(trackId: string): Promise<void> {
   const path = `walkedTracks/${trackId}`;
   try {
     await deleteDoc(doc(db, 'walkedTracks', trackId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function parseActiveSurveyDoc(
+  id: string,
+  data: Record<string, unknown>,
+): ActiveSurveyPresence | null {
+  const lat = Number(data.latitude);
+  const lng = Number(data.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (data.status !== 'active') return null;
+
+  const rawTrail = Array.isArray(data.recentTrail) ? data.recentTrail : [];
+  const recentTrail: WalkedLatLng[] = [];
+  for (const item of rawTrail.slice(-MAX_ACTIVE_SURVEY_TRAIL_POINTS)) {
+    const obj = item as Partial<WalkedLatLng>;
+    const pLat = Number(obj?.lat);
+    const pLng = Number(obj?.lng);
+    if (Number.isFinite(pLat) && Number.isFinite(pLng)) {
+      recentTrail.push({ lat: roundCoord(pLat), lng: roundCoord(pLng) });
+    }
+  }
+  if (recentTrail.length === 0) {
+    recentTrail.push({ lat: roundCoord(lat), lng: roundCoord(lng) });
+  }
+
+  return {
+    userId: String(data.userId ?? id),
+    displayName: String(data.displayName ?? '調査員'),
+    status: 'active',
+    latitude: roundCoord(lat),
+    longitude: roundCoord(lng),
+    recentTrail,
+    startedAt: toIsoString(data.startedAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+export function subscribeActiveSurveys(
+  onData: (surveys: ActiveSurveyPresence[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = 'activeSurveys';
+  const qActive = query(collection(db, path), where('status', '==', 'active'), limit(40));
+
+  return onSnapshot(
+    qActive,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => parseActiveSurveyDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((item): item is ActiveSurveyPresence => item !== null);
+      onData(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+  );
+}
+
+export async function upsertActiveSurvey(
+  uid: string,
+  input: {
+    displayName: string;
+    latitude: number;
+    longitude: number;
+    recentTrail: WalkedLatLng[];
+    startedAt: string;
+  },
+): Promise<void> {
+  if (!Number.isFinite(input.latitude) || !Number.isFinite(input.longitude)) return;
+  const lat = Math.max(-90, Math.min(90, roundCoord(input.latitude)));
+  const lng = Math.max(-180, Math.min(180, roundCoord(input.longitude)));
+  const safeTrail = input.recentTrail
+    .filter((pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lng))
+    .slice(-MAX_ACTIVE_SURVEY_TRAIL_POINTS)
+    .map((pt) => ({
+      lat: Math.max(-90, Math.min(90, roundCoord(pt.lat))),
+      lng: Math.max(-180, Math.min(180, roundCoord(pt.lng))),
+    }));
+  if (safeTrail.length === 0) {
+    safeTrail.push({ lat, lng });
+  }
+
+  const path = `activeSurveys/${uid}`;
+  try {
+    await setDoc(doc(db, 'activeSurveys', uid), {
+      userId: uid,
+      displayName: (input.displayName.trim() || '調査員').slice(0, 60),
+      status: 'active',
+      latitude: lat,
+      longitude: lng,
+      recentTrail: safeTrail,
+      startedAt: (input.startedAt || new Date().toISOString()).slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function clearActiveSurvey(uid: string): Promise<void> {
+  const path = `activeSurveys/${uid}`;
+  try {
+    await deleteDoc(doc(db, 'activeSurveys', uid));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

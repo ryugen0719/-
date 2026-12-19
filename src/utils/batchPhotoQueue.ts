@@ -38,7 +38,7 @@ export type BatchItemStatus =
   | 'error'
   | 'saved';
 
-export type BatchLocationSource = 'exif' | 'default' | 'manual';
+export type BatchLocationSource = 'exif' | 'gps' | 'default' | 'manual';
 
 export type BatchEditableField =
   | 'category'
@@ -51,6 +51,7 @@ export interface BatchPhotoDraft {
   latitude: number;
   longitude: number;
   locationSource: BatchLocationSource;
+  locationAccuracyMeters?: number | null;
   areaId: string;
   observedAt: string;
   category: LitterCategory | '';
@@ -104,6 +105,8 @@ export function createQueuedBatchItem(params: {
   defaultLat: number;
   defaultLng: number;
   defaultAreaId: string;
+  defaultLocationSource?: BatchLocationSource;
+  defaultAccuracyMeters?: number | null;
   nowIso?: string;
 }): BatchPhotoItem {
   return {
@@ -120,7 +123,8 @@ export function createQueuedBatchItem(params: {
     draft: {
       latitude: params.defaultLat,
       longitude: params.defaultLng,
-      locationSource: 'default',
+      locationSource: params.defaultLocationSource ?? 'default',
+      locationAccuracyMeters: params.defaultAccuracyMeters ?? null,
       areaId: params.defaultAreaId,
       observedAt: params.nowIso ?? new Date().toISOString(),
       category: '',

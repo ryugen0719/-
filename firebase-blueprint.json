@@ -243,6 +243,31 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ActiveSurvey": {
+      "title": "ActiveSurvey",
+      "description": "Ephemeral real-time presence record for a participant currently surveying roads so others can avoid same-day overlap.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["active"] },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "recentTrail": { "type": "array", "description": "Up to 15 recent {lat, lng} points showing current walking direction." },
+        "startedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "status",
+        "latitude",
+        "longitude",
+        "recentTrail",
+        "startedAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -277,6 +302,10 @@
     "/walkedTracks/{trackId}": {
       "schema": { "$ref": "#/entities/WalkedTrack" },
       "description": "Shared and personal walked-path trails marking surveyed roads."
+    },
+    "/activeSurveys/{userId}": {
+      "schema": { "$ref": "#/entities/ActiveSurvey" },
+      "description": "Live presence indicators for participants currently conducting field surveys."
     }
   }
 }

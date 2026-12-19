@@ -60,6 +60,12 @@ import {
   type BatchPhotoDraft,
   type BatchPhotoItem,
 } from '../utils/batchPhotoQueue';
+import {
+  acquirePreciseGpsPosition,
+  classifyLocationPrecision,
+  formatLocationAccuracyLabel,
+  type ReportLocationSource,
+} from '../utils/preciseLocation';
 import { CategoryIcon } from './CategoryIcon';
 import { ReportImage } from './ReportImage';
 import { BatchItemEditor } from './BatchItemEditor';
@@ -167,10 +173,12 @@ export function BulkPhotoRegister({
   const [defaultLng, setDefaultLng] = useState<number>(
     initialLocation?.lng ?? areas[0]?.centerLng ?? 139.6917,
   );
-  const [locating, setLocating] = useState(false);
-  const [locationNote, setLocationNote] = useState<string | null>(
-    initialLocation ? '地図から指定した位置' : null,
+  const [defaultLocationSource, setDefaultLocationSource] = useState<ReportLocationSource>(
+    initialLocation ? 'manual' : 'default',
   );
+  const [defaultAccuracyMeters, setDefaultAccuracyMeters] = useState<number | null>(null);
+  const [locating, setLocating] = useState(false);
+  const [locationNote, setLocationNote] = useState<string | null>(null);
   const [showLocationMap, setShowLocationMap] = useState(false);
 
   const [items, setItems] = useState<BatchPhotoItem[]>([]);
@@ -199,14 +207,22 @@ export function BulkPhotoRegister({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
+  const accuracyCircleRef = useRef<L.Circle | null>(null);
+  const gpsAbortRef = useRef<AbortController | null>(null);
+  const userLockedDefaultLocRef = useRef<boolean>(Boolean(initialLocation));
   const itemsRef = useRef<BatchPhotoItem[]>([]);
-  const defaultLocRef = useRef({ lat: defaultLat, lng: defaultLng });
+  const defaultLocRef = useRef({
+    lat: defaultLat,
+    lng: defaultLng,
+    source: defaultLocationSource,
+    accuracyMeters: defaultAccuracyMeters,
+  });
   const areasRef = useRef(areas);
 
   // Single coordinated worker pool, serialized compression mutex & synchronous removal tracker
-  const pendingQueueRef = useRef<Array<{ id: string; file: File }>>([]);
+  const pendingQueueRef = useRef<Array<{ id: string; file: File; captureOrigin: 'camera' | 'gallery' }>>([]);
   const removedIdsRef = useRef<Set<string>>(new Set());
-  const rawFilesRef = useRef<Map<string, File>>(new Map());
+  const rawFilesRef = useRef<Map<string, { file: File; captureOrigin: 'camera' | 'gallery' }>>(new Map());
   const activeWorkersRef = useRef(0);
   const compressChainRef = useRef<Promise<void>>(Promise.resolve());
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -216,14 +232,20 @@ export function BulkPhotoRegister({
   }, [items]);
 
   useEffect(() => {
-    defaultLocRef.current = { lat: defaultLat, lng: defaultLng };
+    defaultLocRef.current = {
+      lat: defaultLat,
+      lng: defaultLng,
+      source: defaultLocationSource,
+      accuracyMeters: defaultAccuracyMeters,
+    };
     areasRef.current = areas;
-  }, [defaultLat, defaultLng, areas]);
+  }, [defaultLat, defaultLng, defaultLocationSource, defaultAccuracyMeters, areas]);
 
   // Abort pending work and revoke object URLs on unmount
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      gpsAbortRef.current?.abort();
       pendingQueueRef.current = [];
       rawFilesRef.current.clear();
       for (const item of itemsRef.current) {
@@ -232,32 +254,11 @@ export function BulkPhotoRegister({
     };
   }, []);
 
-  // Auto-acquire GPS once on mount when no map coordinate was passed
-  useEffect(() => {
-    if (initialLocation || !navigator.geolocation) return;
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const nextLat = Number(pos.coords.latitude.toFixed(6));
-        const nextLng = Number(pos.coords.longitude.toFixed(6));
-        setDefaultLat(nextLat);
-        setDefaultLng(nextLng);
-        setLocationNote(`現在地（精度約${Math.round(pos.coords.accuracy)}m）`);
-        setLocating(false);
-      },
-      () => {
-        setLocating(false);
-      },
-      { enableHighAccuracy: true, timeout: 6000 },
-    );
-  }, [initialLocation]);
-
-  const nearestArea = useMemo(
-    () => findNearestSurveyArea(defaultLat, defaultLng, areas) ?? areas[0],
-    [defaultLat, defaultLng, areas],
-  );
-
-  const applyDefaultLocationToPendingItems = (nextLat: number, nextLng: number) => {
+  const applyDefaultLocationToPendingItems = (
+    nextLat: number,
+    nextLng: number,
+    nextAccuracyMeters?: number | null,
+  ) => {
     const nextArea = findNearestSurveyArea(nextLat, nextLng, areasRef.current);
     setItems((prev) =>
       prev.map((item) =>
@@ -268,6 +269,7 @@ export function BulkPhotoRegister({
                 ...item.draft,
                 latitude: nextLat,
                 longitude: nextLng,
+                locationAccuracyMeters: nextAccuracyMeters ?? item.draft.locationAccuracyMeters,
                 areaId: nextArea?.id ?? item.draft.areaId,
               },
             }
@@ -276,18 +278,88 @@ export function BulkPhotoRegister({
     );
   };
 
+  const runPreciseDefaultGps = (options?: { background?: boolean }) => {
+    const background = options?.background ?? false;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      if (!background) {
+        setLocationNote('GPS非対応のため地図から指定してください');
+        setShowLocationMap(true);
+      }
+      return;
+    }
+    gpsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    gpsAbortRef.current = ctrl;
+    setLocating(true);
+    if (!background) {
+      setLocationNote('現在地を高精度測位中…');
+    }
+
+    void acquirePreciseGpsPosition({
+      targetAccuracyMeters: 12,
+      maxWaitMs: 6500,
+      signal: ctrl.signal,
+      onProgress: (progress) => {
+        if (ctrl.signal.aborted || (background && userLockedDefaultLocRef.current)) return;
+        setDefaultLat(progress.lat);
+        setDefaultLng(progress.lng);
+        setDefaultLocationSource('gps');
+        setDefaultAccuracyMeters(progress.accuracyMeters);
+        setLocationNote(`現在地を測位中（±${progress.accuracyMeters}m）…`);
+        applyDefaultLocationToPendingItems(progress.lat, progress.lng, progress.accuracyMeters);
+      },
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted || (background && userLockedDefaultLocRef.current)) return;
+        setDefaultLat(res.lat);
+        setDefaultLng(res.lng);
+        setDefaultLocationSource('gps');
+        setDefaultAccuracyMeters(res.accuracyMeters);
+        setLocationNote(null);
+        setLocating(false);
+        applyDefaultLocationToPendingItems(res.lat, res.lng, res.accuracyMeters);
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setLocating(false);
+        if (!background) {
+          setLocationNote(
+            err instanceof Error ? err.message : '現在地を取得できませんでした',
+          );
+          setShowLocationMap(true);
+        } else {
+          setLocationNote(null);
+        }
+      });
+  };
+
+  // Auto-acquire high-precision GPS once on mount when no map coordinate was passed
+  useEffect(() => {
+    if (initialLocation) return;
+    runPreciseDefaultGps({ background: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialLocation]);
+
+  const nearestArea = useMemo(
+    () => findNearestSurveyArea(defaultLat, defaultLng, areas) ?? areas[0],
+    [defaultLat, defaultLng, areas],
+  );
+
   useEffect(() => {
     if (!showLocationMap || !mapContainerRef.current || mapRef.current) return;
+    const container = mapContainerRef.current;
 
-    const map = L.map(mapContainerRef.current, {
+    const map = L.map(container, {
       center: [defaultLat, defaultLng],
-      zoom: 16,
+      zoom: 18,
+      maxZoom: 19,
       zoomAnimation: false,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
       maxZoom: 19,
+      crossOrigin: 'anonymous',
     }).addTo(map);
 
     const pinIcon = L.divIcon({
@@ -303,12 +375,17 @@ export function BulkPhotoRegister({
     }).addTo(map);
 
     const updatePoint = (lat: number, lng: number) => {
+      gpsAbortRef.current?.abort();
+      setLocating(false);
+      userLockedDefaultLocRef.current = true;
       const rLat = Number(lat.toFixed(6));
       const rLng = Number(lng.toFixed(6));
       setDefaultLat(rLat);
       setDefaultLng(rLng);
-      setLocationNote('地図で基準位置を指定済');
-      applyDefaultLocationToPendingItems(rLat, rLng);
+      setDefaultLocationSource('manual');
+      setDefaultAccuracyMeters(null);
+      setLocationNote(null);
+      applyDefaultLocationToPendingItems(rLat, rLng, null);
     };
 
     marker.on('dragend', () => {
@@ -324,7 +401,18 @@ export function BulkPhotoRegister({
     mapRef.current = map;
     markerRef.current = marker;
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(container);
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+
     return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+      accuracyCircleRef.current = null;
       map.stop();
       map.off();
       map.remove();
@@ -335,38 +423,50 @@ export function BulkPhotoRegister({
   }, [showLocationMap]);
 
   useEffect(() => {
-    if (mapRef.current && markerRef.current) {
-      markerRef.current.setLatLng([defaultLat, defaultLng]);
-      mapRef.current.setView([defaultLat, defaultLng], mapRef.current.getZoom(), {
+    const map = mapRef.current;
+    const marker = markerRef.current;
+    if (!map || !marker) return;
+    marker.setLatLng([defaultLat, defaultLng]);
+    if (defaultLocationSource !== 'manual') {
+      map.setView([defaultLat, defaultLng], map.getZoom(), {
         animate: false,
       });
     }
-  }, [defaultLat, defaultLng]);
+    if (accuracyCircleRef.current) {
+      accuracyCircleRef.current.remove();
+      accuracyCircleRef.current = null;
+    }
+    if (
+      defaultLocationSource !== 'manual' &&
+      typeof defaultAccuracyMeters === 'number' &&
+      Number.isFinite(defaultAccuracyMeters) &&
+      defaultAccuracyMeters > 0
+    ) {
+      accuracyCircleRef.current = L.circle([defaultLat, defaultLng], {
+        radius: Math.min(defaultAccuracyMeters, 500),
+        color:
+          defaultAccuracyMeters <= 15
+            ? '#0F766E'
+            : defaultAccuracyMeters <= 40
+              ? '#0284C7'
+              : '#D97706',
+        fillColor:
+          defaultAccuracyMeters <= 15
+            ? '#14B8A6'
+            : defaultAccuracyMeters <= 40
+              ? '#38BDF8'
+              : '#F59E0B',
+        fillOpacity: 0.14,
+        weight: 1.5,
+        dashArray: '4 4',
+        interactive: false,
+      }).addTo(map);
+    }
+  }, [defaultLat, defaultLng, defaultAccuracyMeters, defaultLocationSource, showLocationMap]);
 
   const handleRefreshGps = () => {
-    if (!navigator.geolocation) {
-      setLocationNote('GPS非対応のため地図から指定してください');
-      setShowLocationMap(true);
-      return;
-    }
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const nextLat = Number(pos.coords.latitude.toFixed(6));
-        const nextLng = Number(pos.coords.longitude.toFixed(6));
-        setDefaultLat(nextLat);
-        setDefaultLng(nextLng);
-        setLocationNote(`現在地を取得（精度約${Math.round(pos.coords.accuracy)}m）`);
-        setLocating(false);
-        applyDefaultLocationToPendingItems(nextLat, nextLng);
-      },
-      () => {
-        setLocating(false);
-        setLocationNote('現在地を取得できませんでした');
-        setShowLocationMap(true);
-      },
-      { enableHighAccuracy: true, timeout: 8000 },
-    );
+    userLockedDefaultLocRef.current = false;
+    runPreciseDefaultGps({ background: false });
   };
 
   /**
@@ -405,7 +505,12 @@ export function BulkPhotoRegister({
     }
   };
 
-  const processSingleTask = async (itemId: string, file: File, signal: AbortSignal) => {
+  const processSingleTask = async (
+    itemId: string,
+    file: File,
+    captureOrigin: 'camera' | 'gallery',
+    signal: AbortSignal,
+  ) => {
     // Skip only if explicitly aborted or removed by user (immune to React commit timing)
     if (signal.aborted || removedIdsRef.current.has(itemId)) return;
 
@@ -416,6 +521,7 @@ export function BulkPhotoRegister({
     );
 
     let compressedBlob: Blob;
+    let needsCameraGpsStamp = false;
     try {
       const compressed = await compressSerialized(file, signal);
       if (signal.aborted || removedIdsRef.current.has(itemId)) {
@@ -427,13 +533,14 @@ export function BulkPhotoRegister({
       }
       compressedBlob = compressed.blob;
       rawFilesRef.current.delete(itemId);
+      needsCameraGpsStamp = captureOrigin === 'camera' && !compressed.exifLocation;
 
       setItems((prev) =>
         prev.map((it) => {
           if (it.id !== itemId) return it;
           const exifLoc = compressed.exifLocation;
-          const nextLat = exifLoc ? exifLoc.lat : it.draft.latitude;
-          const nextLng = exifLoc ? exifLoc.lng : it.draft.longitude;
+          const nextLat = exifLoc ? Number(exifLoc.lat.toFixed(6)) : it.draft.latitude;
+          const nextLng = exifLoc ? Number(exifLoc.lng.toFixed(6)) : it.draft.longitude;
           const exifArea = exifLoc
             ? findNearestSurveyArea(nextLat, nextLng, areasRef.current)
             : null;
@@ -449,6 +556,9 @@ export function BulkPhotoRegister({
               latitude: nextLat,
               longitude: nextLng,
               locationSource: exifLoc ? 'exif' : it.draft.locationSource,
+              locationAccuracyMeters: exifLoc
+                ? (exifLoc.accuracyMeters ?? null)
+                : it.draft.locationAccuracyMeters,
               areaId: exifArea?.id ?? it.draft.areaId,
               observedAt: compressed.exifCapturedAt ?? it.draft.observedAt,
             },
@@ -466,8 +576,52 @@ export function BulkPhotoRegister({
       return;
     }
 
+    // Mobile browsers strip EXIF GPS on direct camera capture; acquire fresh GPS per shot in parallel with AI!
+    const cameraGpsPromise =
+      needsCameraGpsStamp && typeof navigator !== 'undefined' && navigator.geolocation
+        ? acquirePreciseGpsPosition({
+            targetAccuracyMeters: 12,
+            maxWaitMs: 4500,
+            goodEnoughAfterMs: 2200,
+            signal,
+          })
+            .then((gps) => {
+              if (signal.aborted || removedIdsRef.current.has(itemId)) return;
+              const gpsArea = findNearestSurveyArea(gps.lat, gps.lng, areasRef.current);
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === itemId && it.draft.locationSource !== 'manual'
+                    ? {
+                        ...it,
+                        draft: {
+                          ...it.draft,
+                          latitude: gps.lat,
+                          longitude: gps.lng,
+                          locationSource: 'gps',
+                          locationAccuracyMeters: gps.accuracyMeters,
+                          areaId: gpsArea?.id ?? it.draft.areaId,
+                        },
+                      }
+                    : it,
+                ),
+              );
+              if (!userLockedDefaultLocRef.current) {
+                setDefaultLat(gps.lat);
+                setDefaultLng(gps.lng);
+                setDefaultLocationSource('gps');
+                setDefaultAccuracyMeters(gps.accuracyMeters);
+              }
+            })
+            .catch(() => {
+              // Keep existing default coordinate gracefully if GPS is unavailable
+            })
+        : Promise.resolve();
+
     try {
-      const classification = await classifyWithRateLimitRetry(compressedBlob, signal);
+      const [classification] = await Promise.all([
+        classifyWithRateLimitRetry(compressedBlob, signal),
+        cameraGpsPromise,
+      ]);
       if (signal.aborted || removedIdsRef.current.has(itemId)) return;
       setItems((prev) =>
         prev.map((it) =>
@@ -498,7 +652,7 @@ export function BulkPhotoRegister({
       const next = pendingQueueRef.current.shift();
       if (!next) break;
       activeWorkersRef.current += 1;
-      void processSingleTask(next.id, next.file, signal).finally(() => {
+      void processSingleTask(next.id, next.file, next.captureOrigin, signal).finally(() => {
         activeWorkersRef.current = Math.max(0, activeWorkersRef.current - 1);
         if (!signal.aborted && pendingQueueRef.current.length > 0) {
           pumpWorkers();
@@ -507,7 +661,10 @@ export function BulkPhotoRegister({
     }
   };
 
-  const enqueueFiles = async (fileList: FileList | File[]) => {
+  const enqueueFiles = async (
+    fileList: FileList | File[],
+    captureOrigin: 'camera' | 'gallery' = 'gallery',
+  ) => {
     const rawFiles = Array.from(fileList);
     const validFiles = rawFiles.filter((f) => isLikelyImageFile(f));
     if (validFiles.length === 0) {
@@ -568,7 +725,7 @@ export function BulkPhotoRegister({
     if (accepted.length === 0) return;
 
     setSaveError(null);
-    const { lat, lng } = defaultLocRef.current;
+    const { lat, lng, accuracyMeters } = defaultLocRef.current;
     const area = findNearestSurveyArea(lat, lng, areasRef.current) ?? areasRef.current[0];
     const nowIso = new Date().toISOString();
 
@@ -583,6 +740,7 @@ export function BulkPhotoRegister({
           defaultLat: lat,
           defaultLng: lng,
           defaultAreaId: area?.id ?? 'area-1',
+          defaultAccuracyMeters: accuracyMeters,
           nowIso,
         }),
       };
@@ -590,11 +748,13 @@ export function BulkPhotoRegister({
 
     const newItems = pairs.map((p) => p.item);
     for (const p of pairs) {
-      rawFilesRef.current.set(p.item.id, p.file);
+      rawFilesRef.current.set(p.item.id, { file: p.file, captureOrigin });
     }
     itemsRef.current = [...itemsRef.current, ...newItems];
     setItems((prev) => [...prev, ...newItems]);
-    pendingQueueRef.current.push(...pairs.map((p) => ({ id: p.item.id, file: p.file })));
+    pendingQueueRef.current.push(
+      ...pairs.map((p) => ({ id: p.item.id, file: p.file, captureOrigin })),
+    );
     pumpWorkers();
   };
 
@@ -617,15 +777,19 @@ export function BulkPhotoRegister({
 
   const handleRetryClassify = async (item: BatchPhotoItem) => {
     if (!item.photoBlob) {
-      const rawFile = rawFilesRef.current.get(item.id);
-      if (!rawFile) return;
+      const rawEntry = rawFilesRef.current.get(item.id);
+      if (!rawEntry) return;
       removedIdsRef.current.delete(item.id);
       setItems((prev) =>
         prev.map((it) =>
           it.id === item.id ? { ...it, status: 'queued', errorMessage: null } : it,
         ),
       );
-      pendingQueueRef.current.push({ id: item.id, file: rawFile });
+      pendingQueueRef.current.push({
+        id: item.id,
+        file: rawEntry.file,
+        captureOrigin: rawEntry.captureOrigin,
+      });
       pumpWorkers();
       return;
     }
@@ -762,7 +926,7 @@ export function BulkPhotoRegister({
         multiple
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            void enqueueFiles(e.target.files);
+            void enqueueFiles(e.target.files, 'gallery');
           }
           e.target.value = '';
         }}
@@ -776,7 +940,7 @@ export function BulkPhotoRegister({
         capture="environment"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            void enqueueFiles(e.target.files);
+            void enqueueFiles(e.target.files, 'camera');
           }
           e.target.value = '';
         }}
@@ -789,13 +953,25 @@ export function BulkPhotoRegister({
           <div className="min-w-0 text-xs">
             <div className="font-semibold text-slate-900 truncate">
               {nearestArea?.name ?? '調査エリア'}
-              {locationNote ? (
-                <span className="font-normal text-slate-500"> · {locationNote}</span>
-              ) : null}
             </div>
-            <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-              {defaultLat.toFixed(5)}, {defaultLng.toFixed(5)}
-              <span className="hidden sm:inline"> · 写真にGPS情報がある場合は自動で優先されます</span>
+            <div
+              className={`text-[11px] tabular-nums mt-0.5 truncate flex items-center gap-1 ${
+                !locating &&
+                (defaultLocationSource === 'default' ||
+                  (defaultLocationSource === 'gps' &&
+                    classifyLocationPrecision(defaultAccuracyMeters) === 'low'))
+                  ? 'text-amber-800 font-medium'
+                  : 'text-slate-500'
+              }`}
+            >
+              {locating && <Loader2 className="w-3 h-3 animate-spin text-teal-700 shrink-0" />}
+              <span className="truncate">
+                {locationNote ??
+                  formatLocationAccuracyLabel(defaultAccuracyMeters, defaultLocationSource)}
+              </span>
+              <span className="hidden sm:inline text-slate-400">
+                · 写真にGPSがある場合は自動で優先
+              </span>
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -805,8 +981,12 @@ export function BulkPhotoRegister({
               disabled={locating}
               className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
             >
-              <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{locating ? '取得中…' : '現在地'}</span>
+              {locating ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+              ) : (
+                <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{locating ? '測位中…' : '現在地'}</span>
             </button>
             <button
               type="button"
@@ -823,11 +1003,14 @@ export function BulkPhotoRegister({
           <div className="space-y-1">
             <div
               ref={mapContainerRef}
-              className="w-full h-52 rounded-xl overflow-hidden border border-slate-200 z-0"
+              className="w-full h-56 rounded-xl overflow-hidden border border-slate-200 z-0"
             />
-            <p className="text-[11px] text-slate-500">
-              地図をタップまたはピンを動かして、位置情報がない写真の基準地点を指定できます。
-            </p>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span>地図をタップまたはピンを動かして、位置情報がない写真の基準地点を指定できます。</span>
+              <span className="tabular-nums font-mono shrink-0">
+                {defaultLat.toFixed(5)}, {defaultLng.toFixed(5)}
+              </span>
+            </div>
           </div>
         )}
       </section>
@@ -843,7 +1026,7 @@ export function BulkPhotoRegister({
           e.preventDefault();
           setIsDragging(false);
           if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            void enqueueFiles(e.dataTransfer.files);
+            void enqueueFiles(e.dataTransfer.files, 'gallery');
           }
         }}
         className={`bg-white border rounded-2xl transition-colors ${
@@ -981,6 +1164,35 @@ export function BulkPhotoRegister({
           </button>
         </div>
       )}
+
+      {/* Non-blocking Precision Reminder for Photos without EXIF/GPS */}
+      {(() => {
+        const defaultLocCount = items.filter(
+          (it) =>
+            it.draft.locationSource === 'default' &&
+            it.status !== 'queued' &&
+            it.status !== 'compressing' &&
+            it.status !== 'saved',
+        ).length;
+        if (defaultLocCount === 0) return null;
+        return (
+          <div
+            role="status"
+            className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              位置情報なしの写真が<strong className="tabular-nums mx-0.5">{defaultLocCount}枚</strong>あります。上の基準地図または各カードの「編集」からピンを合わせると正確に保存されます。
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowLocationMap(true)}
+              className="font-bold text-amber-950 underline whitespace-nowrap"
+            >
+              基準地図を開く
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Analysis-Only Results List (Details hidden until user taps 編集) */}
       {items.length > 0 && (
@@ -1221,42 +1433,57 @@ export function BulkPhotoRegister({
                           )}
                         </div>
 
-                        {/* Quiet Context Line */}
-                        {(item.draft.locationSource === 'exif' ||
-                          item.draft.nearDrain ||
-                          item.draft.hasTrashBin === false ||
-                          item.draft.comment ||
-                          quickSwap) && (
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 pt-0.5">
-                            {item.draft.locationSource === 'exif' && (
-                              <span className="text-teal-700 font-medium">撮影位置を反映</span>
-                            )}
-                            {item.draft.nearDrain && <span>水辺・排水溝付近</span>}
-                            {item.draft.hasTrashBin === false && <span>ゴミ箱なし</span>}
-                            {item.draft.comment && (
-                              <span className="truncate max-w-[220px]">
-                                メモ: {item.draft.comment}
-                              </span>
-                            )}
-                            {quickSwap && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setItems((prev) =>
-                                    prev.map((it) =>
-                                      it.id === item.id
-                                        ? applyRunnerUpToItem(it, quickSwap.field, quickSwap.value)
-                                        : it,
-                                    ),
-                                  )
-                                }
-                                className="text-teal-700 hover:text-teal-900 font-semibold underline underline-offset-2 whitespace-nowrap"
-                              >
-                                「{getFieldLabel(quickSwap.field, quickSwap.value)}」に変更
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        {/* Quiet Context Line (Location accuracy + site flags) */}
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 pt-0.5">
+                          {item.draft.locationSource === 'exif' && (
+                            <span className="text-teal-700 font-medium">
+                              撮影位置を反映
+                              {item.draft.locationAccuracyMeters
+                                ? `（±${Math.max(1, Math.round(item.draft.locationAccuracyMeters))}m）`
+                                : ''}
+                            </span>
+                          )}
+                          {item.draft.locationSource === 'gps' && (
+                            <span className="text-teal-700 font-medium">
+                              撮影時の現在地
+                              {item.draft.locationAccuracyMeters
+                                ? `（±${Math.max(1, Math.round(item.draft.locationAccuracyMeters))}m）`
+                                : ''}
+                            </span>
+                          )}
+                          {item.draft.locationSource === 'manual' && (
+                            <span className="text-teal-700 font-medium">地図で位置を指定済</span>
+                          )}
+                          {item.draft.locationSource === 'default' && (
+                            <span className="text-amber-800 font-medium">
+                              基準位置を使用（編集で微調整可）
+                            </span>
+                          )}
+                          {item.draft.nearDrain && <span>水辺・排水溝付近</span>}
+                          {item.draft.hasTrashBin === false && <span>ゴミ箱なし</span>}
+                          {item.draft.comment && (
+                            <span className="truncate max-w-[220px]">
+                              メモ: {item.draft.comment}
+                            </span>
+                          )}
+                          {quickSwap && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setItems((prev) =>
+                                  prev.map((it) =>
+                                    it.id === item.id
+                                      ? applyRunnerUpToItem(it, quickSwap.field, quickSwap.value)
+                                      : it,
+                                  ),
+                                )
+                              }
+                              className="text-teal-700 hover:text-teal-900 font-semibold underline underline-offset-2 whitespace-nowrap"
+                            >
+                              「{getFieldLabel(quickSwap.field, quickSwap.value)}」に変更
+                            </button>
+                          )}
+                        </div>
 
                         {/* Privacy Warning */}
                         {item.classification?.privacyWarning && item.includePhoto && (

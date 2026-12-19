@@ -12,6 +12,7 @@ import {
   Footprints,
   History,
   ImageDown,
+  Info,
   Layers,
   List,
   ListFilter,
@@ -20,6 +21,7 @@ import {
   Play,
   Plus,
   PlusCircle,
+  Radio,
   RotateCcw,
   Save,
   Search,
@@ -92,9 +94,30 @@ import {
   type WalkedTrack,
   type WalkedTrackVisibility,
 } from '../utils/walkedTracks';
+import {
+  classifyTrackFreshness,
+  computeTrackAgeDays,
+  detectSurveyOverlap,
+  extractRecentTrailPoints,
+  filterFreshActiveSurveys,
+  formatLiveElapsedLabel,
+  formatRelativeFreshnessLabel,
+  getFreshnessLineStyle,
+  LIVE_PRESENCE_HEARTBEAT_MS,
+  loadFreshnessFilterPref,
+  loadShareLivePresencePref,
+  matchesFreshnessFilter,
+  saveFreshnessFilterPref,
+  saveShareLivePresencePref,
+  shouldPublishPresenceUpdate,
+  type ActiveSurveyPresence,
+  type TrackFreshnessFilter,
+} from '../utils/surveyOverlap';
+import { acquirePreciseGpsPosition } from '../utils/preciseLocation';
 import { buildLeafletMarkerHtml, CategoryIcon, MicroSpotIcon } from './CategoryIcon';
 import {
   SurveyQuickLogSheet,
+  type QuickLogLocationOrigin,
   type QuickSurveyLogPayload,
 } from './SurveyQuickLogSheet';
 import { WalkedTracksPanel, type ManualTrackTool } from './WalkedTracksPanel';
@@ -113,8 +136,16 @@ interface LitterMapViewProps {
   onNavigateRegisterAt: (lat: number, lng: number) => void;
   onQuickSaveReport: (payload: QuickSurveyLogPayload) => Promise<LitterReport | undefined>;
   onUndoQuickReport: (reportId: string) => Promise<void> | void;
-  // Walked-path tracks (local + cloud shared)
+  // Walked-path tracks (local + cloud shared) & live active surveyors
   walkedTracks: WalkedTrack[];
+  activeSurveys: ActiveSurveyPresence[];
+  onPublishActiveSurvey: (payload: {
+    latitude: number;
+    longitude: number;
+    recentTrail: WalkedLatLng[];
+    startedAt: string;
+  }) => Promise<void> | void;
+  onClearActiveSurvey: () => Promise<void> | void;
   onSaveWalkedTrack: (track: WalkedTrack) => Promise<void> | void;
   onUpdateWalkedTrack: (
     trackId: string,
@@ -127,6 +158,15 @@ interface LitterMapViewProps {
   isSignedIn: boolean;
   onSignIn: () => Promise<void>;
   openTracksSignal?: number;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatTooltipDate(iso: string): string {
@@ -147,6 +187,9 @@ export function LitterMapView({
   onQuickSaveReport,
   onUndoQuickReport,
   walkedTracks,
+  activeSurveys,
+  onPublishActiveSurvey,
+  onClearActiveSurvey,
   onSaveWalkedTrack,
   onUpdateWalkedTrack,
   onDeleteWalkedTrack,
@@ -172,15 +215,25 @@ export function LitterMapView({
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [mobileTracksSheetOpen, setMobileTracksSheetOpen] = useState(false);
 
-  // Walked-path recording & overlay state
+  // Walked-path recording, freshness & live presence state
   const [showTracksOnMap, setShowTracksOnMap] = useState(true);
   const [trackAuthorFilter, setTrackAuthorFilter] = useState<'all' | 'mine'>('all');
+  const [trackFreshnessFilter, setTrackFreshnessFilter] = useState<TrackFreshnessFilter>(() =>
+    loadFreshnessFilterPref(),
+  );
+  const [shareLivePresence, setShareLivePresence] = useState<boolean>(() =>
+    loadShareLivePresencePref(),
+  );
   const [hiddenTrackIds, setHiddenTrackIds] = useState<Set<string>>(() => new Set());
   const [draftTrack, setDraftTrack] = useState<ActiveDraftTrackState>(() => loadActiveDraftTrack());
   const [gpsRecording, setGpsRecording] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [gpsPosition, setGpsPosition] = useState<WalkedLatLng | null>(null);
+  const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
   const [manualTool, setManualTool] = useState<ManualTrackTool>('none');
+  const [manualProbePoint, setManualProbePoint] = useState<WalkedLatLng | null>(null);
+  const [dismissedOverlapIds, setDismissedOverlapIds] = useState<Set<string>>(() => new Set());
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftElapsedMinutes, setDraftElapsedMinutes] = useState(0);
   const [mapNotice, setMapNotice] = useState<string | null>(null);
@@ -198,6 +251,7 @@ export function LitterMapView({
 
   // Quick-log sheet & undo toast
   const [quickLogLocation, setQuickLogLocation] = useState<WalkedLatLng | null>(null);
+  const [quickLogOrigin, setQuickLogOrigin] = useState<QuickLogLocationOrigin>('map_center');
   const [lastQuickSaved, setLastQuickSaved] = useState<{
     reportId: string;
     label: string;
@@ -209,13 +263,21 @@ export function LitterMapView({
   const areaLayerRef = useRef<L.LayerGroup | null>(null);
   const savedTracksLayerRef = useRef<L.LayerGroup | null>(null);
   const draftTrackLayerRef = useRef<L.LayerGroup | null>(null);
+  const liveSurveysLayerRef = useRef<L.LayerGroup | null>(null);
   const heatLayerRef = useRef<LeafletCanvasHeatmapLayer | null>(null);
   const markerLayerRef = useRef<L.LayerGroup | null>(null);
   const gpsMarkerRef = useRef<L.CircleMarker | null>(null);
   const draftMarkerRef = useRef<L.Marker | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const gpsWatchIdRef = useRef<number | null>(null);
+  const locateAbortRef = useRef<AbortController | null>(null);
   const hasCenteredFirstGpsRef = useRef(false);
+
+  // Live presence publishing throttle refs
+  const lastPresenceSentRef = useRef<{ point: WalkedLatLng; sentAtMs: number } | null>(null);
+  const hasPublishedPresenceRef = useRef(false);
+  const gpsPositionRef = useRef<WalkedLatLng | null>(null);
+  const manualProbePointRef = useRef<WalkedLatLng | null>(null);
 
   // Manual trace drawing refs
   const manualToolRef = useRef<ManualTrackTool>(manualTool);
@@ -236,6 +298,28 @@ export function LitterMapView({
     draftTrackRef.current = draftTrack;
     saveActiveDraftTrack(draftTrack);
   }, [draftTrack]);
+
+  useEffect(() => {
+    gpsPositionRef.current = gpsPosition;
+  }, [gpsPosition]);
+
+  useEffect(() => {
+    manualProbePointRef.current = manualProbePoint;
+  }, [manualProbePoint]);
+
+  useEffect(() => {
+    saveFreshnessFilterPref(trackFreshnessFilter);
+  }, [trackFreshnessFilter]);
+
+  useEffect(() => {
+    saveShareLivePresencePref(shareLivePresence);
+  }, [shareLivePresence]);
+
+  // Refresh clock once per minute so stale live presence (>15 min) and elapsed labels stay accurate
+  useEffect(() => {
+    const timer = window.setInterval(() => setPresenceNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Track responsive desktop breakpoint (lg: 1024px)
   useEffect(() => {
@@ -331,11 +415,56 @@ export function LitterMapView({
     return walkedTracks.filter((track) => {
       if (hiddenTrackIds.has(track.id)) return false;
       if (trackAuthorFilter === 'mine') {
-        return track.userId === currentUserId || track.source === 'local';
+        if (!(track.userId === currentUserId || track.source === 'local')) return false;
       }
-      return true;
+      return matchesFreshnessFilter(track, trackFreshnessFilter, presenceNowMs);
     });
-  }, [walkedTracks, showTracksOnMap, hiddenTrackIds, trackAuthorFilter, currentUserId]);
+  }, [
+    walkedTracks,
+    showTracksOnMap,
+    hiddenTrackIds,
+    trackAuthorFilter,
+    trackFreshnessFilter,
+    currentUserId,
+    presenceNowMs,
+  ]);
+
+  const freshOtherLiveSurveys = useMemo(
+    () => filterFreshActiveSurveys(activeSurveys, currentUserId, presenceNowMs),
+    [activeSurveys, currentUserId, presenceNowMs],
+  );
+
+  const isPublishingLivePresence =
+    isSignedIn && shareLivePresence && (gpsRecording || manualTool === 'draw');
+
+  // Determine the active geographic probe for gentle overlap alerts
+  const activeOverlapProbePoint = useMemo<WalkedLatLng | null>(() => {
+    if (gpsRecording && gpsPosition) return gpsPosition;
+    if (manualTool === 'draw' && manualProbePoint) return manualProbePoint;
+    if (draftPin) return draftPin;
+    if (quickLogLocation) return quickLogLocation;
+    return null;
+  }, [gpsRecording, gpsPosition, manualTool, manualProbePoint, draftPin, quickLogLocation]);
+
+  const overlapAlert = useMemo(
+    () =>
+      detectSurveyOverlap({
+        point: activeOverlapProbePoint,
+        tracks: walkedTracks,
+        activeSurveys: freshOtherLiveSurveys,
+        currentUserId,
+        nowMs: presenceNowMs,
+        dismissedIds: dismissedOverlapIds,
+      }),
+    [
+      activeOverlapProbePoint,
+      walkedTracks,
+      freshOtherLiveSurveys,
+      currentUserId,
+      presenceNowMs,
+      dismissedOverlapIds,
+    ],
+  );
 
   const draftDistanceMeters = useMemo(
     () => computeTrackDistanceMeters(draftTrack.strokes),
@@ -373,6 +502,7 @@ export function LitterMapView({
     areaLayerRef.current = L.layerGroup().addTo(map);
     savedTracksLayerRef.current = L.layerGroup().addTo(map);
     draftTrackLayerRef.current = L.layerGroup().addTo(map);
+    liveSurveysLayerRef.current = L.layerGroup().addTo(map);
     heatLayerRef.current = new LeafletCanvasHeatmapLayer([], {
       bandwidthMeters: DEFAULT_HEATMAP_BANDWIDTH,
     }).addTo(map);
@@ -444,6 +574,7 @@ export function LitterMapView({
       areaLayerRef.current = null;
       savedTracksLayerRef.current = null;
       draftTrackLayerRef.current = null;
+      liveSurveysLayerRef.current = null;
       heatLayerRef.current = null;
       markerLayerRef.current = null;
       gpsMarkerRef.current = null;
@@ -499,6 +630,7 @@ export function LitterMapView({
         // Ignore capture errors
       }
       const startPt = pointFromEvent(ev);
+      setManualProbePoint(startPt);
       activeDrawPointsRef.current = [startPt];
       if (liveDrawPolylineRef.current) {
         liveDrawPolylineRef.current.remove();
@@ -548,6 +680,7 @@ export function LitterMapView({
       const simplified = simplifyStrokePoints(rawPts, 4);
       if (simplified.length < 2) return;
 
+      setManualProbePoint(simplified[simplified.length - 1]);
       const nowIso = new Date().toISOString();
       setDraftTrack((prev) => ({
         ...prev,
@@ -606,6 +739,11 @@ export function LitterMapView({
           lng: roundCoord(pos.coords.longitude),
         };
         setGpsPosition(pt);
+        setGpsAccuracyMeters(
+          Number.isFinite(pos.coords.accuracy) && pos.coords.accuracy > 0
+            ? Math.round(pos.coords.accuracy)
+            : null,
+        );
         setGpsError(null);
 
         if (!hasCenteredFirstGpsRef.current && mapRef.current) {
@@ -642,6 +780,80 @@ export function LitterMapView({
     };
   }, [gpsRecording]);
 
+  // Publish throttled live "いま調査中" presence to Firestore while actively recording, and clean up immediately on stop/unmount
+  useEffect(() => {
+    if (!isPublishingLivePresence) {
+      if (hasPublishedPresenceRef.current) {
+        hasPublishedPresenceRef.current = false;
+        lastPresenceSentRef.current = null;
+        void onClearActiveSurvey();
+      }
+      return;
+    }
+
+    const tryPublish = (force = false) => {
+      const currentPt =
+        gpsPositionRef.current ??
+        manualProbePointRef.current ??
+        draftTrackRef.current.lastGpsPoint ??
+        (() => {
+          const strokes = draftTrackRef.current.strokes;
+          const lastStroke = strokes[strokes.length - 1];
+          return lastStroke?.points[lastStroke.points.length - 1] ?? null;
+        })();
+
+      if (!currentPt) return;
+      const now = Date.now();
+      if (!force && !shouldPublishPresenceUpdate(lastPresenceSentRef.current, currentPt, now)) {
+        return;
+      }
+
+      lastPresenceSentRef.current = { point: currentPt, sentAtMs: now };
+      hasPublishedPresenceRef.current = true;
+      const recentTrail = extractRecentTrailPoints(draftTrackRef.current.strokes, currentPt);
+      void onPublishActiveSurvey({
+        latitude: currentPt.lat,
+        longitude: currentPt.lng,
+        recentTrail,
+        startedAt: draftTrackRef.current.startedAt ?? new Date(now).toISOString(),
+      });
+    };
+
+    tryPublish(false);
+    const heartbeatTimer = window.setInterval(() => tryPublish(true), LIVE_PRESENCE_HEARTBEAT_MS);
+
+    const handlePageHide = () => {
+      if (hasPublishedPresenceRef.current) {
+        hasPublishedPresenceRef.current = false;
+        void onClearActiveSurvey();
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.clearInterval(heartbeatTimer);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [
+    isPublishingLivePresence,
+    gpsPosition,
+    manualProbePoint,
+    onPublishActiveSurvey,
+    onClearActiveSurvey,
+  ]);
+
+  // Ensure live presence and active locate requests are cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      locateAbortRef.current?.abort();
+      if (hasPublishedPresenceRef.current) {
+        hasPublishedPresenceRef.current = false;
+        lastPresenceSentRef.current = null;
+        void onClearActiveSurvey();
+      }
+    };
+  }, [onClearActiveSurvey]);
+
   // Render live GPS position indicator
   useEffect(() => {
     const map = mapRef.current;
@@ -661,7 +873,7 @@ export function LitterMapView({
     }
   }, [gpsPosition, gpsRecording]);
 
-  // Render saved walked tracks as soft translucent lines UNDER pins
+  // Render saved walked tracks colored by freshness tier (0-3d / 4-30d / 31d+) UNDER pins
   useEffect(() => {
     const layer = savedTracksLayerRef.current;
     if (!layer) return;
@@ -670,9 +882,13 @@ export function LitterMapView({
 
     for (const track of visibleWalkedTracks) {
       const isOwn = track.userId === currentUserId || track.source === 'local';
-      const strokeColor = isOwn ? '#0D9488' : '#0284C7';
-      const strokeOpacity = isOwn ? 0.42 : 0.34;
-      const tooltipHtml = `<div style="font-size:11px;line-height:1.4"><strong>${track.title}</strong><br/>${formatTooltipDate(track.startedAt)} · ${formatWalkDistance(track.distanceMeters)}${!isOwn ? ` · ${track.recorderDisplayName}` : ''}</div>`;
+      const tier = classifyTrackFreshness(track, presenceNowMs);
+      const ageDays = computeTrackAgeDays(track, presenceNowMs);
+      const freshnessLabel = formatRelativeFreshnessLabel(ageDays);
+      const style = getFreshnessLineStyle(tier);
+      const safeTitle = escapeHtml(track.title);
+      const safeRecorder = escapeHtml(isOwn ? '自分' : track.recorderDisplayName);
+      const tooltipHtml = `<div style="font-size:11px;line-height:1.45"><strong>${safeTitle}</strong><br/><span style="color:${style.color};font-weight:700">${escapeHtml(freshnessLabel)} 調査済</span> · ${formatWalkDistance(track.distanceMeters)}<br/><span style="color:#64748B">${formatTooltipDate(track.startedAt)} · ${safeRecorder}</span></div>`;
 
       for (const stroke of track.strokes) {
         if (stroke.points.length < 2) continue;
@@ -681,17 +897,18 @@ export function LitterMapView({
         // Soft outer halo for clear daylight legibility over OSM road lines
         L.polyline(latLngs, {
           color: '#FFFFFF',
-          weight: 10,
-          opacity: 0.45,
+          weight: style.weight + 3.5,
+          opacity: style.haloOpacity,
           lineCap: 'round',
           lineJoin: 'round',
           interactive: false,
         }).addTo(layer);
 
         L.polyline(latLngs, {
-          color: strokeColor,
-          weight: 6.5,
-          opacity: strokeOpacity,
+          color: style.color,
+          weight: style.weight,
+          opacity: style.opacity,
+          dashArray: style.dashArray,
           lineCap: 'round',
           lineJoin: 'round',
           interactive: manualTool === 'none',
@@ -700,7 +917,63 @@ export function LitterMapView({
           .addTo(layer);
       }
     }
-  }, [visibleWalkedTracks, showTracksOnMap, currentUserId, manualTool]);
+  }, [visibleWalkedTracks, showTracksOnMap, currentUserId, manualTool, presenceNowMs]);
+
+  // Render other active live surveyors ("いま調査中") with pulsing presence marker + short recent trail
+  useEffect(() => {
+    const layer = liveSurveysLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!showTracksOnMap || freshOtherLiveSurveys.length === 0) return;
+
+    for (const survey of freshOtherLiveSurveys) {
+      const safeName = escapeHtml(survey.displayName);
+      const elapsedLabel = escapeHtml(formatLiveElapsedLabel(survey.startedAt, presenceNowMs));
+
+      if (survey.recentTrail.length >= 2) {
+        const trailLatLngs = survey.recentTrail.map((p) => [p.lat, p.lng] as [number, number]);
+        L.polyline(trailLatLngs, {
+          color: '#FFFFFF',
+          weight: 8,
+          opacity: 0.85,
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false,
+        }).addTo(layer);
+
+        L.polyline(trailLatLngs, {
+          color: '#D97706',
+          weight: 4.5,
+          opacity: 0.85,
+          dashArray: '6 6',
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false,
+        }).addTo(layer);
+      }
+
+      const liveIcon = L.divIcon({
+        className: 'live-survey-marker-icon',
+        html: `<div style="position:relative;display:flex;align-items:center;justify-content:center;width:28px;height:28px;">
+          <span class="live-survey-ripple" style="position:absolute;inset:2px;border-radius:9999px;background:rgba(217,119,6,0.38);"></span>
+          <span style="position:relative;width:14px;height:14px;border-radius:9999px;background:#D97706;border:2.5px solid #FFFFFF;box-shadow:0 2px 6px rgba(15,23,42,0.35);"></span>
+          <span style="position:absolute;top:24px;left:50%;transform:translateX(-50%);white-space:nowrap;background:rgba(15,23,42,0.88);color:#FFFFFF;font-size:10px;font-weight:700;padding:1px 6px;border-radius:6px;box-shadow:0 2px 6px rgba(15,23,42,0.22);">${safeName} · 調査中</span>
+        </div>`,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+      });
+
+      L.marker([survey.latitude, survey.longitude], {
+        icon: liveIcon,
+        zIndexOffset: 250,
+      })
+        .bindTooltip(
+          `<div style="font-size:11px;line-height:1.4"><strong>${safeName}さんがいま調査中</strong><br/><span style="color:#64748B">${elapsedLabel}</span></div>`,
+          { direction: 'top', offset: [0, -10] },
+        )
+        .addTo(layer);
+    }
+  }, [freshOtherLiveSurveys, showTracksOnMap, presenceNowMs]);
 
   // Render active draft strokes (currently recording / manually drawn)
   useEffect(() => {
@@ -979,6 +1252,16 @@ export function LitterMapView({
     setMobileTracksSheetOpen(false);
   }, []);
 
+  const handleFocusLiveSurveyor = useCallback((survey: ActiveSurveyPresence) => {
+    const map = mapRef.current;
+    if (!map) return;
+    setShowTracksOnMap(true);
+    map.setView([survey.latitude, survey.longitude], Math.max(16, map.getZoom()), {
+      animate: false,
+    });
+    setMobileTracksSheetOpen(false);
+  }, []);
+
   const handleToggleTrackVisibilityOnMap = useCallback((trackId: string) => {
     setHiddenTrackIds((prev) => {
       const next = new Set(prev);
@@ -990,12 +1273,16 @@ export function LitterMapView({
 
   const handleOpenQuickLogHere = () => {
     const center = mapRef.current?.getCenter();
-    const loc = gpsPosition ?? {
-      lat: roundCoord(center?.lat ?? 35.6138),
-      lng: roundCoord(center?.lng ?? 139.6285),
-    };
+    const hasLiveGps = Boolean(gpsPosition && gpsRecording);
+    const loc = hasLiveGps && gpsPosition
+      ? gpsPosition
+      : {
+          lat: roundCoord(center?.lat ?? 35.6138),
+          lng: roundCoord(center?.lng ?? 139.6285),
+        };
     setMobileTracksSheetOpen(false);
     setDraftPin(null);
+    setQuickLogOrigin(hasLiveGps ? 'gps' : 'map_center');
     setQuickLogLocation(loc);
   };
 
@@ -1004,18 +1291,36 @@ export function LitterMapView({
       setGpsStatus('このブラウザはGPS取得に対応していません。地図を操作してご確認ください。');
       return;
     }
-    setGpsStatus('現在地を取得中...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude } = pos.coords;
-        mapRef.current?.setView([latitude, longitude], 16, { animate: false });
+    locateAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    locateAbortRef.current = ctrl;
+    setGpsStatus('現在地を高精度測位中…');
+    void acquirePreciseGpsPosition({
+      targetAccuracyMeters: 12,
+      maxWaitMs: 6500,
+      signal: ctrl.signal,
+      onProgress: (progress) => {
+        if (ctrl.signal.aborted) return;
+        setGpsPosition({ lat: progress.lat, lng: progress.lng });
+        setGpsAccuracyMeters(progress.accuracyMeters);
+        setGpsStatus(`現在地を測位中（±${progress.accuracyMeters}m）…`);
+      },
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setGpsPosition({ lat: res.lat, lng: res.lng });
+        setGpsAccuracyMeters(res.accuracyMeters);
+        mapRef.current?.setView([res.lat, res.lng], 17, { animate: false });
         setGpsStatus(null);
-      },
-      () => {
-        setGpsStatus('位置情報の取得が許可されていないか、取得できませんでした。');
-      },
-      { enableHighAccuracy: true, timeout: 8000 },
-    );
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setGpsStatus(
+          err instanceof Error
+            ? err.message
+            : '位置情報の取得が許可されていないか、取得できませんでした。',
+        );
+      });
   };
 
   // Close export popover on outside click or Escape
@@ -1378,6 +1683,13 @@ export function LitterMapView({
     onToggleTrackVisibilityOnMap: handleToggleTrackVisibilityOnMap,
     trackAuthorFilter,
     onChangeTrackAuthorFilter: setTrackAuthorFilter,
+    trackFreshnessFilter,
+    onChangeTrackFreshnessFilter: setTrackFreshnessFilter,
+    shareLivePresence,
+    onToggleShareLivePresence: () => setShareLivePresence((v) => !v),
+    isPublishingLivePresence,
+    liveSurveyors: freshOtherLiveSurveys,
+    onFocusLiveSurveyor: handleFocusLiveSurveyor,
     onFocusTrack: handleFocusTrack,
     onUpdateTrack: onUpdateWalkedTrack,
     onDeleteTrack: onDeleteWalkedTrack,
@@ -1963,6 +2275,94 @@ export function LitterMapView({
               </div>
             )}
 
+            {/* Gentle Non-Blocking Proximity Overlap Banner */}
+            {overlapAlert && (
+              <div
+                role="status"
+                data-testid="survey-overlap-banner"
+                className={`absolute ${
+                  manualTool !== 'none' || mapNotice ? 'top-14' : 'top-3'
+                } left-3 right-16 sm:right-auto sm:max-w-md z-[412] flex items-center justify-between gap-2.5 pl-3 pr-1.5 py-2 backdrop-blur-md rounded-xl border shadow-md text-xs ${
+                  overlapAlert.kind === 'live_surveyor'
+                    ? 'bg-amber-50/95 border-amber-300 text-amber-950'
+                    : overlapAlert.kind === 'recent_track'
+                      ? 'bg-emerald-50/95 border-emerald-300 text-emerald-950'
+                      : 'bg-sky-50/95 border-sky-200 text-slate-900'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  {overlapAlert.kind === 'live_surveyor' ? (
+                    <Radio className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  ) : (
+                    <Info
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        overlapAlert.kind === 'recent_track' ? 'text-emerald-700' : 'text-sky-700'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="min-w-0 leading-snug">
+                    <div className="font-bold text-xs">{overlapAlert.title}</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">{overlapAlert.detail}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="dismiss-overlap-banner-btn"
+                  onClick={() =>
+                    setDismissedOverlapIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(overlapAlert.id);
+                      return next;
+                    })
+                  }
+                  aria-label="お知らせを閉じる"
+                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg opacity-70 hover:opacity-100 hover:bg-black/5 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Compact Freshness & Live Surveyors Legend on Map Canvas */}
+            {showTracksOnMap && !draftPin && (
+              <div
+                data-testid="map-freshness-legend"
+                className={`absolute ${
+                  isDesktop
+                    ? 'bottom-3 left-3'
+                    : gpsRecording || hasDraftPoints
+                      ? 'bottom-[118px] left-3'
+                      : 'bottom-[82px] left-3'
+                } z-[404] flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1.5 bg-white/92 backdrop-blur-sm border border-slate-200/90 rounded-lg shadow-xs text-[10px] font-medium text-slate-700`}
+              >
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span className="w-3 h-1.5 rounded-full bg-emerald-700/85" />
+                  3日以内
+                </span>
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span className="w-3 h-1 rounded-full bg-sky-600/60" />
+                  4〜30日
+                </span>
+                {trackFreshnessFilter === 'all' && (
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <span className="w-3 border-t-2 border-dashed border-slate-400" />
+                    31日〜
+                  </span>
+                )}
+                {freshOtherLiveSurveys.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleFocusLiveSurveyor(freshOtherLiveSurveys[0])}
+                    className="inline-flex items-center gap-1 font-bold text-amber-800 hover:underline whitespace-nowrap"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                    調査中 {freshOtherLiveSurveys.length}人
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Quick-Save Undo Toast */}
             {lastQuickSaved && (
               <div
@@ -2030,6 +2430,7 @@ export function LitterMapView({
                     onClick={() => {
                       const loc = draftPin;
                       setDraftPin(null);
+                      setQuickLogOrigin('map_tap');
                       setQuickLogLocation(loc);
                     }}
                     className="inline-flex items-center justify-center gap-1 py-2 px-2.5 min-h-[40px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
@@ -2215,6 +2616,8 @@ export function LitterMapView({
         <SurveyQuickLogSheet
           open={Boolean(quickLogLocation)}
           location={quickLogLocation}
+          locationOrigin={quickLogOrigin}
+          initialAccuracyMeters={quickLogOrigin === 'gps' ? gpsAccuracyMeters : null}
           linkedSegment={null}
           onClose={() => setQuickLogLocation(null)}
           onOpenFullRegister={() => {
@@ -2224,7 +2627,6 @@ export function LitterMapView({
           }}
           onSubmit={async (payload) => {
             const saved = await onQuickSaveReport(payload);
-            setQuickLogLocation(null);
             if (saved) {
               setLastQuickSaved({
                 reportId: saved.id,

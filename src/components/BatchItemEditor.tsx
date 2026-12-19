@@ -5,6 +5,8 @@ import {
   CameraOff,
   Check,
   ChevronUp,
+  Loader2,
+  LocateFixed,
   MapPin,
   Minus,
   Plus,
@@ -35,6 +37,10 @@ import type {
   BatchPhotoItem,
 } from '../utils/batchPhotoQueue';
 import { findNearestSurveyArea } from '../utils/litterAnalytics';
+import {
+  acquirePreciseGpsPosition,
+  formatLocationAccuracyLabel,
+} from '../utils/preciseLocation';
 import { CategoryIcon, MicroSpotIcon } from './CategoryIcon';
 
 const SPOT_GROUPS_WITH_ITEMS = SPOT_GROUP_LIST.map((group) => ({
@@ -65,10 +71,14 @@ export function BatchItemEditor({
   onClose,
 }: BatchItemEditorProps) {
   const { draft } = item;
-  const [showMiniMap, setShowMiniMap] = useState(false);
+  const [showMiniMap, setShowMiniMap] = useState(draft.locationSource === 'default');
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [gpsStatusNote, setGpsStatusNote] = useState<string | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
+  const accuracyCircleRef = useRef<L.Circle | null>(null);
+  const gpsAbortRef = useRef<AbortController | null>(null);
   const onPatchRef = useRef(onPatchDraft);
   const areasRef = useRef(areas);
 
@@ -78,24 +88,33 @@ export function BatchItemEditor({
   }, [onPatchDraft, areas]);
 
   useEffect(() => {
-    if (!showMiniMap || !mapContainerRef.current || mapRef.current) return;
+    return () => {
+      gpsAbortRef.current?.abort();
+    };
+  }, []);
 
-    const map = L.map(mapContainerRef.current, {
+  useEffect(() => {
+    if (!showMiniMap || !mapContainerRef.current || mapRef.current) return;
+    const container = mapContainerRef.current;
+
+    const map = L.map(container, {
       center: [draft.latitude, draft.longitude],
-      zoom: 16,
+      zoom: 18,
+      maxZoom: 19,
       zoomAnimation: false,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
       maxZoom: 19,
+      crossOrigin: 'anonymous',
     }).addTo(map);
 
     const pinIcon = L.divIcon({
       className: '',
-      html: `<div style="width:24px;height:24px;border-radius:9999px;background:#0F766E;border:3px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:700;">●</div>`,
-      iconSize: [24, 24],
-      iconAnchor: [12, 12],
+      html: `<div style="width:26px;height:26px;border-radius:9999px;background:#0F766E;border:3px solid #fff;box-shadow:0 3px 8px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:700;">●</div>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
     });
 
     const marker = L.marker([draft.latitude, draft.longitude], {
@@ -104,6 +123,9 @@ export function BatchItemEditor({
     }).addTo(map);
 
     const applyPosition = (lat: number, lng: number) => {
+      gpsAbortRef.current?.abort();
+      setLocatingGps(false);
+      setGpsStatusNote(null);
       const roundedLat = Number(lat.toFixed(6));
       const roundedLng = Number(lng.toFixed(6));
       const nearest = findNearestSurveyArea(roundedLat, roundedLng, areasRef.current);
@@ -111,6 +133,7 @@ export function BatchItemEditor({
         latitude: roundedLat,
         longitude: roundedLng,
         locationSource: 'manual',
+        locationAccuracyMeters: null,
         ...(nearest ? { areaId: nearest.id } : {}),
       });
     };
@@ -128,7 +151,18 @@ export function BatchItemEditor({
     mapRef.current = map;
     markerRef.current = marker;
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(container);
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+
     return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+      accuracyCircleRef.current = null;
       map.stop();
       map.off();
       map.remove();
@@ -139,10 +173,89 @@ export function BatchItemEditor({
   }, [showMiniMap]);
 
   useEffect(() => {
-    if (mapRef.current && markerRef.current) {
-      markerRef.current.setLatLng([draft.latitude, draft.longitude]);
+    const map = mapRef.current;
+    const marker = markerRef.current;
+    if (!map || !marker) return;
+    marker.setLatLng([draft.latitude, draft.longitude]);
+    if (draft.locationSource !== 'manual') {
+      map.panTo([draft.latitude, draft.longitude], { animate: false });
     }
-  }, [draft.latitude, draft.longitude]);
+    if (accuracyCircleRef.current) {
+      accuracyCircleRef.current.remove();
+      accuracyCircleRef.current = null;
+    }
+    const acc = draft.locationAccuracyMeters;
+    if (
+      draft.locationSource !== 'manual' &&
+      typeof acc === 'number' &&
+      Number.isFinite(acc) &&
+      acc > 0
+    ) {
+      accuracyCircleRef.current = L.circle([draft.latitude, draft.longitude], {
+        radius: Math.min(acc, 500),
+        color: acc <= 15 ? '#0F766E' : acc <= 40 ? '#0284C7' : '#D97706',
+        fillColor: acc <= 15 ? '#14B8A6' : acc <= 40 ? '#38BDF8' : '#F59E0B',
+        fillOpacity: 0.14,
+        weight: 1.5,
+        dashArray: '4 4',
+        interactive: false,
+      }).addTo(map);
+    }
+  }, [draft.latitude, draft.longitude, draft.locationAccuracyMeters, draft.locationSource, showMiniMap]);
+
+  const handleAcquireGpsForItem = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsStatusNote('この端末ではGPS取得に対応していません。地図をタップしてください。');
+      setShowMiniMap(true);
+      return;
+    }
+    gpsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    gpsAbortRef.current = ctrl;
+    setLocatingGps(true);
+    setGpsStatusNote('現在地を高精度測位中…');
+    void acquirePreciseGpsPosition({
+      targetAccuracyMeters: 12,
+      maxWaitMs: 6500,
+      signal: ctrl.signal,
+      onProgress: (progress) => {
+        if (ctrl.signal.aborted) return;
+        const nearest = findNearestSurveyArea(progress.lat, progress.lng, areasRef.current);
+        onPatchRef.current({
+          latitude: progress.lat,
+          longitude: progress.lng,
+          locationSource: 'gps',
+          locationAccuracyMeters: progress.accuracyMeters,
+          ...(nearest ? { areaId: nearest.id } : {}),
+        });
+        setGpsStatusNote(`現在地を測位中（±${progress.accuracyMeters}m）…`);
+      },
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const nearest = findNearestSurveyArea(res.lat, res.lng, areasRef.current);
+        onPatchRef.current({
+          latitude: res.lat,
+          longitude: res.lng,
+          locationSource: 'gps',
+          locationAccuracyMeters: res.accuracyMeters,
+          ...(nearest ? { areaId: nearest.id } : {}),
+        });
+        setGpsStatusNote(null);
+        setLocatingGps(false);
+        setShowMiniMap(true);
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setLocatingGps(false);
+        setGpsStatusNote(
+          err instanceof Error
+            ? `${err.message}。地図でピンを合わせてください。`
+            : '現在地を取得できませんでした。地図でピンを合わせてください。',
+        );
+        setShowMiniMap(true);
+      });
+  };
 
   const handleStepCount = (delta: number) => {
     const next = Math.max(0, (draft.count ?? 0) + delta);
@@ -471,24 +584,45 @@ export function BatchItemEditor({
           )}
           <button
             type="button"
+            onClick={handleAcquireGpsForItem}
+            disabled={locatingGps}
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1 px-3 min-h-[44px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap"
+          >
+            {locatingGps ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            {locatingGps ? '測位中…' : '現在地を取得'}
+          </button>
+          <button
+            type="button"
             onClick={() => setShowMiniMap((v) => !v)}
             className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1 px-3 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap"
           >
             <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-            {showMiniMap ? '地図を閉じる' : '位置を調整'}
+            {showMiniMap ? '地図を閉じる' : '地図で微調整'}
           </button>
         </div>
       </div>
 
       {showMiniMap && (
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           <div
             ref={mapContainerRef}
-            className="w-full h-48 rounded-xl overflow-hidden border border-slate-200 z-0"
+            className="w-full h-52 rounded-xl overflow-hidden border border-slate-200 z-0"
           />
-          <p className="text-[11px] text-slate-500 tabular-nums">
-            {draft.latitude.toFixed(5)}, {draft.longitude.toFixed(5)} ·
-            地図をタップまたはピンを動かして調整できます
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
+            <span className={draft.locationSource === 'default' ? 'text-amber-800 font-medium' : ''}>
+              {gpsStatusNote ??
+                formatLocationAccuracyLabel(draft.locationAccuracyMeters, draft.locationSource)}
+            </span>
+            <span className="tabular-nums font-mono text-slate-500">
+              {draft.latitude.toFixed(5)}, {draft.longitude.toFixed(5)}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            地図をタップまたはピンをドラッグしてゴミの正確な位置へ合わせられます。
           </p>
         </div>
       )}

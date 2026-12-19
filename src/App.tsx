@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   auth,
+  clearActiveSurvey,
   createCloudReport,
   createCloudSurveyArea,
   createCloudSurveySession,
@@ -23,6 +24,7 @@ import {
   formatFirebaseAuthError,
   logOutUser,
   signInWithGoogle,
+  subscribeActiveSurveys,
   subscribeReports,
   subscribeWalkedTracks,
   updateCloudReport,
@@ -30,6 +32,7 @@ import {
   updateUserDisplayName,
   updateUserRankingAnonymousPreference,
   uploadReportPhoto,
+  upsertActiveSurvey,
 } from './lib/firebase';
 import {
   SEED_REPORTS,
@@ -52,9 +55,11 @@ import {
   haversineWalkMeters,
   loadLocalWalkedTracks,
   saveLocalWalkedTracks,
+  type WalkedLatLng,
   type WalkedTrack,
   type WalkedTrackVisibility,
 } from './utils/walkedTracks';
+import type { ActiveSurveyPresence } from './utils/surveyOverlap';
 import { HomeView } from './components/HomeView';
 import { LitterMapView } from './components/LitterMapView';
 import type { QuickSurveyLogPayload } from './components/SurveyQuickLogSheet';
@@ -144,6 +149,7 @@ export default function App() {
     loadLocalWalkedTracks(),
   );
   const [cloudWalkedTracks, setCloudWalkedTracks] = useState<WalkedTrack[]>([]);
+  const [activeSurveys, setActiveSurveys] = useState<ActiveSurveyPresence[]>([]);
 
   const [areas, setAreas] = useState<SurveyArea[]>(() =>
     loadLocalJson(LOCAL_AREAS_KEY, SEED_SURVEY_AREAS),
@@ -261,6 +267,7 @@ export default function App() {
         setUserProfile(null);
         setCloudReports([]);
         setCloudWalkedTracks([]);
+        setActiveSurveys([]);
       }
       setAuthReady(true);
     });
@@ -286,6 +293,13 @@ export default function App() {
       (items) => setCloudWalkedTracks(items),
       () => {
         showToast('通った道のクラウド同期中にエラーが発生しました。');
+      },
+    );
+
+    const unsubActiveSurveys = subscribeActiveSurveys(
+      (items) => setActiveSurveys(items),
+      () => {
+        // Non-blocking: live presence is an enhancement
       },
     );
 
@@ -318,6 +332,7 @@ export default function App() {
     return () => {
       unsubReports();
       unsubWalkedTracks();
+      unsubActiveSurveys();
     };
   }, [authReady, firebaseUser, userProfile, showToast]);
 
@@ -529,6 +544,35 @@ export default function App() {
     },
     [isSignedIn, firebaseUser, showToast],
   );
+
+  const handlePublishActiveSurvey = useCallback(
+    async (payload: {
+      latitude: number;
+      longitude: number;
+      recentTrail: WalkedLatLng[];
+      startedAt: string;
+    }) => {
+      if (!isSignedIn || !firebaseUser) return;
+      try {
+        await upsertActiveSurvey(firebaseUser.uid, {
+          displayName: effectiveSubmissionDisplayName,
+          ...payload,
+        });
+      } catch {
+        // Live presence updates fail silently to never disrupt field recording
+      }
+    },
+    [isSignedIn, firebaseUser, effectiveSubmissionDisplayName],
+  );
+
+  const handleClearActiveSurvey = useCallback(async () => {
+    if (!isSignedIn || !firebaseUser) return;
+    try {
+      await clearActiveSurvey(firebaseUser.uid);
+    } catch {
+      // Ignore cleanup errors when offline or already removed
+    }
+  }, [isSignedIn, firebaseUser]);
 
   const handleSubmitReport = async (
     data: {
@@ -1122,6 +1166,9 @@ export default function App() {
             }}
             onUndoQuickReport={handleUndoReport}
             walkedTracks={walkedTracks}
+            activeSurveys={activeSurveys}
+            onPublishActiveSurvey={handlePublishActiveSurvey}
+            onClearActiveSurvey={handleClearActiveSurvey}
             onSaveWalkedTrack={handleSaveWalkedTrack}
             onUpdateWalkedTrack={handleUpdateWalkedTrack}
             onDeleteWalkedTrack={handleDeleteWalkedTrack}
@@ -1222,6 +1269,9 @@ export default function App() {
             onClearAuthError={() => setAuthError(null)}
             onSignOut={async () => {
               try {
+                if (firebaseUser) {
+                  await clearActiveSurvey(firebaseUser.uid).catch(() => {});
+                }
                 await logOutUser();
                 showToast('ログアウトしました。');
               } catch {

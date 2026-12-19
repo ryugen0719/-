@@ -28,6 +28,7 @@ import {
 } from './mapExportData';
 
 import type { WalkedTrack } from './walkedTracks';
+import { classifyTrackFreshness, getFreshnessLineStyle } from './surveyOverlap';
 
 export {
   buildExportFilename,
@@ -507,32 +508,41 @@ export async function renderMapToPng(
     }
   }
 
-  // 2b-2. Draw visible Walked Tracks ("通った道") under heatmap and markers
+  // 2b-2. Draw visible Walked Tracks ("通った道") colored by freshness under heatmap and markers
   if (walkedTracks.length > 0) {
+    const nowMs = now.getTime();
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const track of walkedTracks) {
-      const isOwn = track.userId === currentUserId || track.source === 'local';
-      const strokeColor = isOwn ? 'rgba(13, 148, 136, 0.45)' : 'rgba(2, 132, 199, 0.36)';
+      const style = getFreshnessLineStyle(classifyTrackFreshness(track, nowMs));
+      const dashPattern = style.dashArray
+        ? style.dashArray.split(' ').map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+        : [];
       for (const stroke of track.strokes) {
         if (stroke.points.length < 2) continue;
         const pts = stroke.points.map((p) => map.latLngToContainerPoint([p.lat, p.lng]));
 
         // White outer halo for clarity over road lines
+        ctx.save();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = style.haloOpacity;
         ctx.beginPath();
         ctx.moveTo(pts[0].x, headerH + pts[0].y);
         for (let i = 1; i < pts.length; i += 1) {
           ctx.lineTo(pts[i].x, headerH + pts[i].y);
         }
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-        ctx.lineWidth = 10;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = style.weight + 3.5;
         ctx.stroke();
 
-        // Walked path line
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = 6.5;
+        // Walked path line styled by freshness tier
+        ctx.setLineDash(dashPattern);
+        ctx.globalAlpha = style.opacity;
+        ctx.strokeStyle = style.color;
+        ctx.lineWidth = style.weight;
         ctx.stroke();
+        ctx.restore();
       }
     }
     ctx.restore();

@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   PlusCircle,
+  Radio,
   Save,
   Square,
   Trash2,
@@ -27,6 +28,15 @@ import {
   type WalkedTrack,
   type WalkedTrackVisibility,
 } from '../utils/walkedTracks';
+import {
+  classifyTrackFreshness,
+  computeTrackAgeDays,
+  formatLiveElapsedLabel,
+  formatRelativeFreshnessLabel,
+  matchesFreshnessFilter,
+  type ActiveSurveyPresence,
+  type TrackFreshnessFilter,
+} from '../utils/surveyOverlap';
 
 export type ManualTrackTool = 'none' | 'draw' | 'erase';
 
@@ -54,6 +64,13 @@ export interface WalkedTracksPanelProps {
   onToggleTrackVisibilityOnMap: (trackId: string) => void;
   trackAuthorFilter: 'all' | 'mine';
   onChangeTrackAuthorFilter: (filter: 'all' | 'mine') => void;
+  trackFreshnessFilter: TrackFreshnessFilter;
+  onChangeTrackFreshnessFilter: (filter: TrackFreshnessFilter) => void;
+  shareLivePresence: boolean;
+  onToggleShareLivePresence: () => void;
+  isPublishingLivePresence: boolean;
+  liveSurveyors: ActiveSurveyPresence[];
+  onFocusLiveSurveyor: (survey: ActiveSurveyPresence) => void;
   onFocusTrack: (track: WalkedTrack) => void;
   onUpdateTrack: (
     trackId: string,
@@ -103,6 +120,13 @@ export function WalkedTracksPanel({
   onToggleTrackVisibilityOnMap,
   trackAuthorFilter,
   onChangeTrackAuthorFilter,
+  trackFreshnessFilter,
+  onChangeTrackFreshnessFilter,
+  shareLivePresence,
+  onToggleShareLivePresence,
+  isPublishingLivePresence,
+  liveSurveyors,
+  onFocusLiveSurveyor,
   onFocusTrack,
   onUpdateTrack,
   onDeleteTrack,
@@ -130,12 +154,18 @@ export function WalkedTracksPanel({
   const hasDraftPoints = draftStrokes.some((s) => s.points.length > 0);
   const canSaveDraft = validDraftStrokes.length > 0;
 
-  const filteredTracks = useMemo(() => {
+  const nowMs = Date.now();
+
+  const authorFilteredTracks = useMemo(() => {
     if (trackAuthorFilter === 'mine') {
       return tracks.filter((t) => t.userId === currentUserId || t.source === 'local');
     }
     return tracks;
   }, [tracks, trackAuthorFilter, currentUserId]);
+
+  const filteredTracks = useMemo(() => {
+    return authorFilteredTracks.filter((t) => matchesFreshnessFilter(t, trackFreshnessFilter, nowMs));
+  }, [authorFilteredTracks, trackFreshnessFilter, nowMs]);
 
   const totalSavedMeters = useMemo(
     () => filteredTracks.reduce((sum, t) => sum + t.distanceMeters, 0),
@@ -253,6 +283,58 @@ export function WalkedTracksPanel({
             {gpsError}
           </p>
         )}
+
+        {/* Live "Surveying Now" Presence Sharing Toggle */}
+        <div className="flex items-center justify-between gap-2.5 pt-1 text-xs">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+              <Radio
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isPublishingLivePresence
+                    ? 'text-amber-600'
+                    : shareLivePresence && isSignedIn
+                      ? 'text-teal-700'
+                      : 'text-slate-400'
+                }`}
+              />
+              <span>いま調査中をみんなに共有</span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+              {!isSignedIn
+                ? 'ログインすると記録中の現在地を共有し、同日のかぶりを防げます。'
+                : isPublishingLivePresence
+                  ? '現在地を共有中（記録を止めると自動で消えます）'
+                  : '記録開始中だけ現在地を共有します（停止で自動消去）'}
+            </p>
+          </div>
+          {isSignedIn ? (
+            <button
+              type="button"
+              role="switch"
+              data-testid="toggle-share-live-presence-btn"
+              aria-checked={shareLivePresence}
+              onClick={onToggleShareLivePresence}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-teal-700 ${
+                shareLivePresence ? 'bg-teal-700' : 'bg-slate-300'
+              }`}
+            >
+              <span className="sr-only">いま調査中をみんなに共有</span>
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                  shareLivePresence ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void onSignIn()}
+              className="text-[11px] font-bold text-teal-800 hover:underline whitespace-nowrap shrink-0"
+            >
+              ログイン
+            </button>
+          )}
+        </div>
 
         {/* Active Draft Summary & Save Controls */}
         {(gpsRecording || hasDraftPoints) && (
@@ -391,6 +473,43 @@ export function WalkedTracksPanel({
         )}
       </section>
 
+      {/* Active Live Surveyors Section (real-time Firestore presence, only shown when someone else is surveying) */}
+      {liveSurveyors.length > 0 && (
+        <section
+          data-testid="live-surveyors-section"
+          className="pt-4 border-t border-slate-200 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+              いま調査中のメンバー（{liveSurveyors.length}人）
+            </h3>
+            <span className="text-[11px] text-slate-500">タップで場所を表示</span>
+          </div>
+          <ul className="divide-y divide-amber-100 border border-amber-200/80 rounded-xl bg-amber-50/45 overflow-hidden">
+            {liveSurveyors.map((survey) => (
+              <li key={survey.userId}>
+                <button
+                  type="button"
+                  onClick={() => onFocusLiveSurveyor(survey)}
+                  className="w-full px-3 py-2 text-left hover:bg-amber-50 flex items-center justify-between gap-2 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 truncate">
+                      {survey.displayName}さん
+                    </div>
+                    <div className="text-[11px] text-slate-600 tabular-nums">
+                      {formatLiveElapsedLabel(survey.startedAt, nowMs)}
+                    </div>
+                  </div>
+                  <Navigation className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {/* Section 2: Saved History & Map Overlay Controls */}
       <section className="pt-4 border-t border-slate-200 space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -415,15 +534,49 @@ export function WalkedTracksPanel({
           </button>
         </div>
 
-        {/* Color Legend (clean inline text, no pill boxes) */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
+        {/* Freshness Period Filter (Monthly 30-day cycle default) */}
+        <div
+          role="group"
+          aria-label="調査済みの鮮度期間"
+          className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl text-[11px] font-semibold"
+        >
+          {(
+            [
+              { id: '30d', label: '直近30日' },
+              { id: '7d', label: '直近7日' },
+              { id: 'all', label: '全期間' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              data-testid={`freshness-filter-${opt.id}`}
+              onClick={() => onChangeTrackFreshnessFilter(opt.id)}
+              aria-pressed={trackFreshnessFilter === opt.id}
+              className={`py-1.5 rounded-lg transition-colors whitespace-nowrap ${
+                trackFreshnessFilter === opt.id
+                  ? 'bg-white text-teal-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Freshness Legend (color + thickness + dashed cue, zero pills) */}
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-slate-600">
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-4 h-1 rounded-full bg-teal-600/75" />
-            自分の調査
+            <span className="w-4 h-1.5 rounded-full bg-emerald-700/80" />
+            3日以内
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-4 h-1 rounded-full bg-sky-600/65" />
-            他メンバーの共有
+            <span className="w-4 h-1 rounded-full bg-sky-600/60" />
+            4〜30日
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-4 border-t-2 border-dashed border-slate-400" />
+            31日〜（再調査目安）
           </span>
         </div>
 
@@ -474,8 +627,21 @@ export function WalkedTracksPanel({
         )}
 
         {filteredTracks.length === 0 ? (
-          <div className="py-6 px-3 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
-            まだ保存された軌跡がありません。「GPSで記録を開始」または「地図をなぞる」で通った道に印を残せます。
+          <div className="py-6 px-3 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl space-y-2">
+            <p>
+              {authorFilteredTracks.length > 0
+                ? 'この期間内に記録された道はまだありません。'
+                : 'まだ保存された軌跡がありません。「GPSで記録を開始」または「地図をなぞる」で通った道に印を残せます。'}
+            </p>
+            {authorFilteredTracks.length > 0 && trackFreshnessFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => onChangeTrackFreshnessFilter('all')}
+                className="text-xs font-bold text-teal-800 hover:underline"
+              >
+                全期間の軌跡（{authorFilteredTracks.length}件）を表示
+              </button>
+            )}
           </div>
         ) : (
           <ul className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-white overflow-hidden">
@@ -485,6 +651,9 @@ export function WalkedTracksPanel({
               const isHidden = hiddenTrackIds.has(track.id);
               const isEditing = editingTrackId === track.id;
               const isDeleting = deletingTrackId === track.id;
+              const freshnessTier = classifyTrackFreshness(track, nowMs);
+              const ageDays = computeTrackAgeDays(track, nowMs);
+              const freshnessLabel = formatRelativeFreshnessLabel(ageDays);
 
               return (
                 <li key={track.id} className="px-3 py-2.5 space-y-1.5">
@@ -542,7 +711,11 @@ export function WalkedTracksPanel({
                           <div className="flex items-center gap-1.5">
                             <span
                               className={`w-1.5 h-3.5 rounded-full shrink-0 ${
-                                isOwn ? 'bg-teal-600' : 'bg-sky-600'
+                                freshnessTier === 'fresh'
+                                  ? 'bg-emerald-700'
+                                  : freshnessTier === 'monthly'
+                                    ? 'bg-sky-600'
+                                    : 'bg-slate-400'
                               }`}
                             />
                             <span
@@ -554,6 +727,18 @@ export function WalkedTracksPanel({
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                            <span
+                              className={
+                                freshnessTier === 'fresh'
+                                  ? 'font-semibold text-emerald-700'
+                                  : freshnessTier === 'monthly'
+                                    ? 'font-medium text-sky-700'
+                                    : 'text-slate-500'
+                              }
+                            >
+                              {freshnessLabel}
+                            </span>
+                            <span aria-hidden="true">·</span>
                             <span>{formatTrackDate(track.startedAt)}</span>
                             <span aria-hidden="true">·</span>
                             <span>{formatWalkDistance(track.distanceMeters)}</span>

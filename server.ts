@@ -54,6 +54,60 @@ async function startServer() {
     res.json({ plan: result.plan });
   });
 
+  app.get('/api/map-tiles/:z/:x/:y.png', async (req: Request, res: Response) => {
+    const z = Number.parseInt(String(req.params.z ?? ''), 10);
+    const x = Number.parseInt(String(req.params.x ?? ''), 10);
+    const y = Number.parseInt(String(req.params.y ?? ''), 10);
+
+    if (
+      !Number.isInteger(z) ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      z < 0 ||
+      z > 19
+    ) {
+      res.status(400).json({ error: 'Invalid tile coordinates.' });
+      return;
+    }
+
+    const maxIndex = 2 ** z;
+    if (x < 0 || x >= maxIndex || y < 0 || y >= maxIndex) {
+      res.status(400).json({ error: 'Tile coordinates out of bounds.' });
+      return;
+    }
+
+    const upstreamUrl = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'GomiLogMapExport/1.0 (+https://gomilog.local)',
+          Accept: 'image/png,image/*;q=0.8',
+        },
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).end();
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || 'image/png';
+      if (!contentType.startsWith('image/')) {
+        res.status(502).end();
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.status(200).send(buf);
+    } catch {
+      res.status(502).end();
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
   const teamSurveyHub = new TeamSurveyHub(path.resolve(__dirname, '.data'));
   teamSurveyHub.mountExpressRoutes(app);
 

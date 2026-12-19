@@ -364,9 +364,10 @@ export function LitterMapView({
       zoomControl: false,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
       maxZoom: 19,
+      crossOrigin: 'anonymous',
     }).addTo(map);
 
     areaLayerRef.current = L.layerGroup().addTo(map);
@@ -415,11 +416,23 @@ export function LitterMapView({
     mapRef.current = map;
 
     const resizeTimer = window.setTimeout(() => {
-      map.invalidateSize();
+      map.invalidateSize({ animate: false });
     }, 150);
+
+    const containerEl = mapContainerRef.current;
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' && containerEl
+        ? new ResizeObserver(() => {
+            map.invalidateSize({ animate: false });
+          })
+        : null;
+    if (resizeObserver && containerEl) {
+      resizeObserver.observe(containerEl);
+    }
 
     return () => {
       window.clearTimeout(resizeTimer);
+      resizeObserver?.disconnect();
       if (gpsWatchIdRef.current !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(gpsWatchIdRef.current);
         gpsWatchIdRef.current = null;
@@ -753,9 +766,14 @@ export function LitterMapView({
   // Respond to external focus target (e.g. from Home or Analytics)
   useEffect(() => {
     if (!focusTarget || !mapRef.current) return;
+    if (!Number.isFinite(focusTarget.lat) || !Number.isFinite(focusTarget.lng)) {
+      onClearFocusTarget();
+      return;
+    }
     mapRef.current.setView([focusTarget.lat, focusTarget.lng], focusTarget.zoom ?? 17, {
       animate: false,
     });
+    mapRef.current.invalidateSize({ animate: false });
     setZoomLevel(focusTarget.zoom ?? 17);
     onClearFocusTarget();
   }, [focusTarget, onClearFocusTarget]);
@@ -1032,6 +1050,8 @@ export function LitterMapView({
         clusters,
         areas,
         showAreas,
+        walkedTracks: showTracksOnMap ? visibleWalkedTracks : [],
+        currentUserId,
         layerMode: mapLayerMode,
         heatmapMetric,
         bandwidthMeters: heatmapBandwidth,
@@ -1048,7 +1068,9 @@ export function LitterMapView({
       });
       triggerFileDownload(result.blob, result.filename);
       setExportFeedback(
-        `${quality === 'high' ? '高画質' : '標準画質'}マップ画像を書き出しました（${result.width}×${result.height}px）`,
+        result.tilesComposited > 0
+          ? `${quality === 'high' ? '高画質' : '標準画質'}マップ画像を書き出しました（${result.width}×${result.height}px）`
+          : `マップ画像を書き出しました（背景地図タイルの取得に失敗したためグリッド背景で出力されました）`,
       );
     } catch {
       setExportFeedback('マップ画像の書き出しに失敗しました。少し待ってから再度お試しください。');

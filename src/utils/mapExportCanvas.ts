@@ -27,6 +27,8 @@ import {
   type TileDrawRect,
 } from './mapExportData';
 
+import type { WalkedTrack } from './walkedTracks';
+
 export {
   buildExportFilename,
   buildMapGeoJson,
@@ -43,6 +45,8 @@ export interface ExportMapPngParams {
   clusters: MarkerCluster[];
   areas: SurveyArea[];
   showAreas: boolean;
+  walkedTracks?: WalkedTrack[];
+  currentUserId?: string;
   layerMode: MapExportLayerMode;
   heatmapMetric: HeatmapMetric;
   bandwidthMeters?: number;
@@ -132,7 +136,23 @@ function formatExportTimestamp(now: Date): string {
   )}:${pad(now.getMinutes())}`;
 }
 
-function loadCorsImage(url: string, timeoutMs = 4500): Promise<HTMLImageElement | null> {
+function isCanvasSafeImage(img: HTMLImageElement): boolean {
+  if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) return false;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 1;
+    probe.height = 1;
+    const pctx = probe.getContext('2d');
+    if (!pctx) return false;
+    pctx.drawImage(img, 0, 0, 1, 1);
+    pctx.getImageData(0, 0, 1, 1);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function loadCorsImage(url: string, timeoutMs = 5500): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -142,7 +162,7 @@ function loadCorsImage(url: string, timeoutMs = 4500): Promise<HTMLImageElement 
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
-      resolve(result);
+      resolve(result && isCanvasSafeImage(result) ? result : null);
     };
 
     const timer = window.setTimeout(() => finish(null), timeoutMs);
@@ -150,6 +170,16 @@ function loadCorsImage(url: string, timeoutMs = 4500): Promise<HTMLImageElement 
     img.onerror = () => finish(null);
     img.src = url;
   });
+}
+
+async function fetchTileImageSafe(rect: TileDrawRect): Promise<HTMLImageElement | null> {
+  // Prefer same-origin tile proxy (100% immune to CORS / non-CORS cache tainting)
+  const proxyUrl = `/api/map-tiles/${rect.z}/${rect.x}/${rect.y}.png`;
+  const viaProxy = await loadCorsImage(proxyUrl, 5500);
+  if (viaProxy) return viaProxy;
+
+  // Fallback directly to OSM CORS tile endpoint if proxy is unavailable
+  return loadCorsImage(rect.url, 5500);
 }
 
 async function fetchHighResTiles(
@@ -166,7 +196,7 @@ async function fetchHighResTiles(
       const idx = nextIdx;
       nextIdx += 1;
       const rect = tiles[idx];
-      const img = await loadCorsImage(rect.url);
+      const img = await fetchTileImageSafe(rect);
       completed += 1;
       onProgress?.(completed, tiles.length);
       if (img) {
@@ -276,6 +306,8 @@ export async function renderMapToPng(
     clusters,
     areas,
     showAreas,
+    walkedTracks = [],
+    currentUserId,
     layerMode,
     heatmapMetric,
     bandwidthMeters = DEFAULT_HEATMAP_BANDWIDTH,
@@ -318,9 +350,10 @@ export async function renderMapToPng(
   const pixelW = Math.round(logicalW * scale);
   const pixelH = Math.round(logicalH * scale);
 
-  // Pre-fetch crisp high-zoom OSM tiles before compositing when in high-res mode
-  let fetchedHighResTiles: Array<{ rect: TileDrawRect; img: HTMLImageElement }> = [];
-  if (!skipTiles && quality === 'high' && plan.tileZoom > Math.round(baseZoom)) {
+  // Always pre-fetch CORS-safe OSM tiles for the viewport (both standard and high quality)
+  // so exported PNGs never lose the basemap due to tainted DOM tiles or zoom parity.
+  let fetchedTiles: Array<{ rect: TileDrawRect; img: HTMLImageElement }> = [];
+  if (!skipTiles) {
     const grid = computeTileGridForViewport({
       centerLat: center.lat,
       centerLng: center.lng,
@@ -330,9 +363,11 @@ export async function renderMapToPng(
       tileZoom: plan.tileZoom,
       renderScale: scale,
     });
-    onProgress?.(`高精細マップタイルを取得中 (0/${grid.length})…`);
-    fetchedHighResTiles = await fetchHighResTiles(grid, (loaded, total) => {
-      onProgress?.(`高精細マップタイルを取得中 (${loaded}/${total})…`);
+    const fetchLabel =
+      quality === 'high' ? '高精細マップタイルを取得中' : 'マップタイルを取得中';
+    onProgress?.(`${fetchLabel} (0/${grid.length})…`);
+    fetchedTiles = await fetchHighResTiles(grid, (loaded, total) => {
+      onProgress?.(`${fetchLabel} (${loaded}/${total})…`);
     });
   }
 
@@ -408,12 +443,13 @@ export async function renderMapToPng(
   let tilesComposited = 0;
 
   if (!skipTiles) {
+    // Draw only verified CORS-safe DOM tiles as an instant base layer
     const containerRect = map.getContainer().getBoundingClientRect();
     const domTileImgs = Array.from(
       map.getContainer().querySelectorAll<HTMLImageElement>('.leaflet-tile-pane img.leaflet-tile'),
     );
     for (const img of domTileImgs) {
-      if (!img.complete || img.naturalWidth === 0) continue;
+      if (!isCanvasSafeImage(img)) continue;
       const rect = img.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) continue;
       const dx = rect.left - containerRect.left;
@@ -426,12 +462,12 @@ export async function renderMapToPng(
       }
     }
 
-    if (fetchedHighResTiles.length > 0) {
-      // Draw high-res tiles directly in physical pixel space for exact 1:1 sharpness
+    if (fetchedTiles.length > 0) {
+      // Draw fetched tiles directly in physical pixel space for exact 1:1 sharpness
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       const headerPx = headerH * scale;
-      for (const { rect, img } of fetchedHighResTiles) {
+      for (const { rect, img } of fetchedTiles) {
         try {
           ctx.drawImage(
             img,
@@ -469,6 +505,37 @@ export async function renderMapToPng(
       ctx.stroke();
       ctx.restore();
     }
+  }
+
+  // 2b-2. Draw visible Walked Tracks ("通った道") under heatmap and markers
+  if (walkedTracks.length > 0) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const track of walkedTracks) {
+      const isOwn = track.userId === currentUserId || track.source === 'local';
+      const strokeColor = isOwn ? 'rgba(13, 148, 136, 0.45)' : 'rgba(2, 132, 199, 0.36)';
+      for (const stroke of track.strokes) {
+        if (stroke.points.length < 2) continue;
+        const pts = stroke.points.map((p) => map.latLngToContainerPoint([p.lat, p.lng]));
+
+        // White outer halo for clarity over road lines
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, headerH + pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) {
+          ctx.lineTo(pts[i].x, headerH + pts[i].y);
+        }
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+        ctx.lineWidth = 10;
+        ctx.stroke();
+
+        // Walked path line
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 6.5;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   // 2c. Composite Quartic KDE Heatmap (native high-res render in high quality mode!)

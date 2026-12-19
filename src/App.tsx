@@ -28,6 +28,7 @@ import {
   updateCloudReport,
   updateCloudWalkedTrack,
   updateUserDisplayName,
+  updateUserRankingAnonymousPreference,
   uploadReportPhoto,
 } from './lib/firebase';
 import {
@@ -59,7 +60,7 @@ import { LitterMapView } from './components/LitterMapView';
 import type { QuickSurveyLogPayload } from './components/SurveyQuickLogSheet';
 import { RegisterReportView } from './components/RegisterReportView';
 import type { BatchRegisterSubmitItem } from './components/BulkPhotoRegister';
-import { AnalyticsView } from './components/AnalyticsView';
+import { AnalyticsView, type AnalyticsLensTab } from './components/AnalyticsView';
 import { MyPageView } from './components/MyPageView';
 import { ReportDetailModal } from './components/ReportDetailModal';
 
@@ -163,10 +164,24 @@ export default function App() {
   } | null>(null);
   const [mapInitialSpotFilter, setMapInitialSpotFilter] = useState<MicroSpotType | null>(null);
   const [openTracksSignal, setOpenTracksSignal] = useState(0);
+  const [analyticsInitialLens, setAnalyticsInitialLens] = useState<AnalyticsLensTab>('overview');
+  const [analyticsLensSignal, setAnalyticsLensSignal] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   const isSignedIn = Boolean(firebaseUser && userProfile);
   const isAdmin = isSignedIn ? userProfile?.role === 'admin' : previewAdminMode;
+  const effectiveSubmissionDisplayName = userProfile
+    ? userProfile.preferAnonymousRanking
+      ? userProfile.anonymousId
+      : userProfile.displayName
+    : 'ゲスト調査員';
+
+  const handleOpenRanking = useCallback(() => {
+    setEditingReport(null);
+    setAnalyticsInitialLens('ranking');
+    setAnalyticsLensSignal((n) => n + 1);
+    setActiveTab('analytics');
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -333,6 +348,9 @@ export default function App() {
       let syncedReports = 0;
       let syncedTracks = 0;
 
+      const resolvedProfileName = profile.preferAnonymousRanking
+        ? profile.anonymousId
+        : profile.displayName;
       const unsyncedReports = localReports.filter((r) => r.source !== 'cloud');
       for (const rep of unsyncedReports.slice(0, 50)) {
         try {
@@ -340,7 +358,7 @@ export default function App() {
             ...rep,
             userId: user.uid,
             anonymousReporterId: profile.anonymousId,
-            reporterDisplayName: profile.displayName,
+            reporterDisplayName: resolvedProfileName,
             status: 'published',
             revisionCount: 0,
           });
@@ -366,7 +384,7 @@ export default function App() {
           await createCloudWalkedTrack(user.uid, {
             ...tr,
             userId: user.uid,
-            recorderDisplayName: profile.displayName,
+            recorderDisplayName: resolvedProfileName,
           });
           syncedTrackIds.add(tr.id);
           syncedTracks += 1;
@@ -381,7 +399,7 @@ export default function App() {
               ? {
                   ...t,
                   userId: user.uid,
-                  recorderDisplayName: profile.displayName,
+                  recorderDisplayName: resolvedProfileName,
                   source: 'cloud',
                 }
               : t,
@@ -433,7 +451,7 @@ export default function App() {
           const cloudTrack: WalkedTrack = {
             ...track,
             userId: firebaseUser.uid,
-            recorderDisplayName: userProfile.displayName,
+            recorderDisplayName: effectiveSubmissionDisplayName,
             source: 'cloud',
           };
           await createCloudWalkedTrack(firebaseUser.uid, cloudTrack);
@@ -453,7 +471,7 @@ export default function App() {
       }
       showToast('通った道をこの端末に保存しました。');
     },
-    [isSignedIn, firebaseUser, userProfile, showToast],
+    [isSignedIn, firebaseUser, userProfile, effectiveSubmissionDisplayName, showToast],
   );
 
   const handleUpdateWalkedTrack = useCallback(
@@ -480,7 +498,7 @@ export default function App() {
                 ...target,
                 ...updates,
                 userId: firebaseUser.uid,
-                recorderDisplayName: userProfile.displayName,
+                recorderDisplayName: effectiveSubmissionDisplayName,
                 updatedAt: nowIso,
               });
               showToast('通った道をクラウドに保存しました。');
@@ -494,7 +512,7 @@ export default function App() {
       }
       showToast('通った道の情報を更新しました。');
     },
-    [walkedTracks, isSignedIn, firebaseUser, userProfile, showToast],
+    [walkedTracks, isSignedIn, firebaseUser, userProfile, effectiveSubmissionDisplayName, showToast],
   );
 
   const handleDeleteWalkedTrack = useCallback(
@@ -622,7 +640,7 @@ export default function App() {
       id: reportId,
       userId: userProfile?.uid ?? 'local-participant',
       anonymousReporterId: userProfile?.anonymousId ?? 'SURV-LOCAL',
-      reporterDisplayName: userProfile?.displayName ?? 'ゲスト調査員',
+      reporterDisplayName: effectiveSubmissionDisplayName,
       latitude: data.latitude,
       longitude: data.longitude,
       category: data.category,
@@ -721,7 +739,7 @@ export default function App() {
         id: reportId,
         userId: userProfile?.uid ?? 'local-participant',
         anonymousReporterId: userProfile?.anonymousId ?? 'SURV-LOCAL',
-        reporterDisplayName: userProfile?.displayName ?? 'ゲスト調査員',
+        reporterDisplayName: effectiveSubmissionDisplayName,
         latitude: item.latitude,
         longitude: item.longitude,
         category: item.category,
@@ -1041,10 +1059,13 @@ export default function App() {
             areas={areas}
             sessions={sessions}
             walkedTracks={walkedTracks}
+            currentUserId={userProfile?.uid ?? 'local-participant'}
+            currentUserProfile={userProfile}
             onNavigate={(tab) => {
               if (tab !== 'register') setEditingReport(null);
               setActiveTab(tab);
             }}
+            onOpenRanking={handleOpenRanking}
             onStartSurvey={() => {
               setEditingReport(null);
               setActiveTab('map');
@@ -1105,7 +1126,7 @@ export default function App() {
             onUpdateWalkedTrack={handleUpdateWalkedTrack}
             onDeleteWalkedTrack={handleDeleteWalkedTrack}
             currentUserId={userProfile?.uid ?? 'local-participant'}
-            currentUserDisplayName={userProfile?.displayName ?? 'ゲスト調査員'}
+            currentUserDisplayName={effectiveSubmissionDisplayName}
             isAdmin={isAdmin}
             isSignedIn={isSignedIn}
             onSignIn={handleSignInWithGoogle}
@@ -1167,12 +1188,24 @@ export default function App() {
             reports={reports}
             areas={areas}
             sessions={sessions}
+            walkedTracks={walkedTracks}
+            currentUserId={userProfile?.uid ?? 'local-participant'}
+            currentUserProfile={userProfile}
+            isSignedIn={isSignedIn}
+            onSignIn={handleSignInWithGoogle}
             onExportCsv={handleExportCsv}
             onFocusLocationOnMap={handleFocusLocationOnMap}
             onNavigateRegister={() => {
               setEditingReport(null);
               setActiveTab('register');
             }}
+            onStartSurvey={() => {
+              setEditingReport(null);
+              setActiveTab('map');
+              setOpenTracksSignal((n) => n + 1);
+            }}
+            initialLens={analyticsInitialLens}
+            initialLensSignal={analyticsLensSignal}
           />
         )}
 
@@ -1205,7 +1238,25 @@ export default function App() {
                 showToast('表示名の更新に失敗しました。');
               }
             }}
+            onUpdatePreferAnonymousRanking={async (preferAnonymous) => {
+              if (!firebaseUser) return;
+              try {
+                await updateUserRankingAnonymousPreference(firebaseUser.uid, preferAnonymous);
+                setUserProfile((p) =>
+                  p ? { ...p, preferAnonymousRanking: preferAnonymous } : p,
+                );
+                showToast(
+                  preferAnonymous
+                    ? '匿名ID優先表示をONにしました。'
+                    : 'ニックネーム表示に戻しました。',
+                );
+              } catch {
+                showToast('表示設定の更新に失敗しました。');
+              }
+            }}
+            onOpenRanking={handleOpenRanking}
             reports={reports}
+            walkedTracks={walkedTracks}
             areas={areas}
             sessions={sessions}
             onSelectReport={setSelectedReport}

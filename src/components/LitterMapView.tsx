@@ -2114,16 +2114,15 @@ export function LitterMapView({
                     </button>
                   )}
 
-                  {(gpsRecording || hasDraftPoints) && (
-                    <button
-                      type="button"
-                      onClick={handleOpenQuickLogHere}
-                      aria-label="ここにゴミを記録"
-                      className="inline-flex items-center justify-center w-11 h-11 text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-xl shrink-0"
-                    >
-                      <PlusCircle className="w-4 h-4" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    data-testid="mobile-quick-log-btn"
+                    onClick={handleOpenQuickLogHere}
+                    aria-label="ここにゴミを記録"
+                    className="inline-flex items-center justify-center w-11 h-11 text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 active:scale-95 rounded-xl transition-all shrink-0"
+                  >
+                    <PlusCircle className="w-5 h-5" />
+                  </button>
                 </div>
               </div>
             )}

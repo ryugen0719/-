@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Images,
   Loader2,
+  LocateFixed,
   MapPin,
   RefreshCw,
   Save,
@@ -91,6 +92,10 @@ export function SurveyQuickLogSheet({
   onSubmit,
   onOpenFullRegister,
 }: SurveyQuickLogSheetProps) {
+  const [activeLoc, setActiveLoc] = useState<LatLngPoint>(location);
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [gpsStatusNote, setGpsStatusNote] = useState<string | null>(null);
+
   const [category, setCategory] = useState<LitterCategory | ''>('pet_bottle');
   const [spotType, setSpotType] = useState<MicroSpotType>('roadside');
   const [quantityLevel, setQuantityLevel] = useState<QuantityLevel>('low');
@@ -101,6 +106,9 @@ export function SurveyQuickLogSheet({
   const [comment, setComment] = useState('');
   const [showAllCategories, setShowAllCategories] = useState(false);
   const [showAllSpots, setShowAllSpots] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [keepOpenAfterSave, setKeepOpenAfterSave] = useState(false);
+  const [savedBurstCount, setSavedBurstCount] = useState(0);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -123,8 +131,14 @@ export function SurveyQuickLogSheet({
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    setActiveLoc(location);
+    setGpsStatusNote(null);
+  }, [location.lat, location.lng]);
+
+  useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
+      setSavedBurstCount(0);
       return;
     }
     setValidationError(null);
@@ -145,6 +159,27 @@ export function SurveyQuickLogSheet({
   const displayedSpots = showAllSpots
     ? MICRO_SPOT_LIST
     : TOP_SPOTS.map((id) => MICRO_SPOT_META[id]);
+
+  const handleRefreshGps = () => {
+    if (!navigator.geolocation || locatingGps) return;
+    setLocatingGps(true);
+    setGpsStatusNote(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setActiveLoc({
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        });
+        setGpsStatusNote(`現在地更新（±${Math.round(pos.coords.accuracy)}m）`);
+        setLocatingGps(false);
+      },
+      () => {
+        setGpsStatusNote('現在地を取得できませんでした');
+        setLocatingGps(false);
+      },
+      { enableHighAccuracy: true, timeout: 7000 },
+    );
+  };
 
   const toggleContextTag = (tag: SurveyContextTagId) => {
     setContextTags((prev) =>
@@ -178,7 +213,7 @@ export function SurveyQuickLogSheet({
     setAiBusy(true);
     setAiError(null);
     setUncertainSuggestion(null);
-    setAiMessage('AIがゴミの種類・場所を判定中…');
+    setAiMessage('AIが種類・場所を判定中…');
     try {
       const result = await classifyLitterPhotoBlob(blob, ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -212,13 +247,20 @@ export function SurveyQuickLogSheet({
     setAiBusy(true);
     setAiError(null);
     setUncertainSuggestion(null);
-    setAiMessage('写真を圧縮してAI解析中…');
+    setAiMessage('写真を最適化してAI判定中…');
 
     try {
       const compressed = await compressSurveyPhoto(file);
       if (ctrl.signal.aborted) return;
       setPhotoBlob(compressed.blob);
       setPhotoPreviewUrl(compressed.previewUrl);
+      if (compressed.exifLocation) {
+        setActiveLoc({
+          lat: Number(compressed.exifLocation.lat.toFixed(6)),
+          lng: Number(compressed.exifLocation.lng.toFixed(6)),
+        });
+        setGpsStatusNote('写真の撮影位置を反映');
+      }
       await runClassification(compressed.blob, ctrl);
     } catch (err) {
       if (ctrl.signal.aborted) return;
@@ -265,8 +307,8 @@ export function SurveyQuickLogSheet({
     try {
       const spotMeta = MICRO_SPOT_META[spotType];
       await onSubmit({
-        latitude: location.lat,
-        longitude: location.lng,
+        latitude: activeLoc.lat,
+        longitude: activeLoc.lng,
         category,
         spotType,
         quantityLevel,
@@ -294,11 +336,17 @@ export function SurveyQuickLogSheet({
       setComment('');
       setContextTags([]);
       clearPhoto();
-      onClose();
+      if (keepOpenAfterSave) {
+        setSavedBurstCount((c) => c + 1);
+      } else {
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
   };
+
+  const detailCount = contextTags.length + (comment.trim() ? 1 : 0);
 
   return (
     <div
@@ -310,50 +358,75 @@ export function SurveyQuickLogSheet({
       onClick={onClose}
     >
       <div
-        className="w-full lg:w-[440px] max-h-[90vh] lg:max-h-[94vh] lg:mr-4 bg-white rounded-t-3xl lg:rounded-3xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+        className="w-full lg:w-[440px] max-h-[92dvh] lg:max-h-[94dvh] lg:mr-4 bg-white rounded-t-3xl lg:rounded-3xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag Handle (Mobile) */}
-        <div className="lg:hidden pt-2.5 pb-1">
+        <div className="lg:hidden pt-2.5 pb-1 shrink-0">
           <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto" aria-hidden="true" />
         </div>
 
         {/* Sheet Header */}
-        <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-slate-900">その場でゴミを記録</h2>
-            <p className="text-[11px] text-slate-500 truncate tabular-nums mt-0.5 flex items-center gap-1">
+        <div className="px-4 sm:px-5 py-2.5 sm:py-3 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-bold text-slate-900 truncate">その場でゴミを記録</h2>
+              {savedBurstCount > 0 && (
+                <span className="text-[11px] font-bold text-teal-700 tabular-nums whitespace-nowrap">
+                  {savedBurstCount}件記録済
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500 truncate tabular-nums mt-0.5 flex items-center gap-1">
               <MapPin className="w-3 h-3 text-teal-700 shrink-0" />
-              {linkedSegment
-                ? `${linkedSegment.name} に自動紐づけ`
-                : `${location.lat.toFixed(5)}, ${location.lng.toFixed(5)}`}
-            </p>
+              <span className="truncate">
+                {gpsStatusNote
+                  ? gpsStatusNote
+                  : linkedSegment
+                    ? `${linkedSegment.name}`
+                    : `${activeLoc.lat.toFixed(5)}, ${activeLoc.lng.toFixed(5)}`}
+              </span>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefreshGps}
+              disabled={locatingGps}
+              aria-label="現在地を再取得"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 transition-transform disabled:opacity-50"
+            >
+              {locatingGps ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <LocateFixed className="w-4 h-4" />
+              )}
+            </button>
             {onOpenFullRegister && (
               <button
                 type="button"
                 onClick={onOpenFullRegister}
-                className="px-2.5 py-1.5 min-h-[36px] text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg whitespace-nowrap"
+                className="px-2.5 min-h-[44px] text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl whitespace-nowrap"
               >
-                一括登録へ
+                一括へ
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
               aria-label="クイック記録を閉じる"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-800 hover:bg-slate-100"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* 1. Optional Photo Capture + AI Auto-Fill */}
-          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2">
+        {/* Scrollable Body (Optimized so Photo + Category + Spot + Quantity fit cleanly in 1 phone screen) */}
+        <div className="flex-1 overflow-y-auto overscroll-contain px-4 sm:px-5 py-3.5 space-y-3.5">
+          {/* 1. One-Tap Camera / Gallery Capture + AI Auto-Fill */}
+          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-2.5 sm:p-3 space-y-2">
             <input
               ref={fileInputRef}
               id="quick-log-photo-input"
@@ -372,106 +445,98 @@ export function SurveyQuickLogSheet({
               className="sr-only"
             />
             {photoPreviewUrl ? (
-              <div className="flex items-start gap-3">
-                <img
-                  src={photoPreviewUrl}
-                  alt="撮影した現場写真"
-                  className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                />
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  {aiError ? (
-                    <div className="text-xs font-semibold text-rose-700 flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span className="leading-snug">{aiError}</span>
-                    </div>
-                  ) : (
-                    <div className="text-xs font-semibold text-slate-900 flex items-start gap-1.5">
-                      {aiBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0 mt-0.5" />
-                      ) : (
-                        <Sparkles className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+              <div className="space-y-2">
+                <div className="flex items-start gap-3">
+                  <img
+                    src={photoPreviewUrl}
+                    alt="撮影した現場写真"
+                    className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {aiError ? (
+                      <div className="text-xs font-semibold text-rose-700 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span className="leading-snug">{aiError}</span>
+                      </div>
+                    ) : (
+                      <div className="text-xs font-semibold text-slate-900 flex items-start gap-1.5">
+                        {aiBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0 mt-0.5" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+                        )}
+                        <span className="leading-snug">{aiMessage ?? '写真添付済み'}</span>
+                      </div>
+                    )}
+                    {uncertainSuggestion &&
+                      uncertainSuggestion.category.value !== 'unknown' &&
+                      !aiBusy && (
+                        <button
+                          type="button"
+                          onClick={() => applyClassificationFields(uncertainSuggestion)}
+                          className="inline-flex items-center px-2.5 min-h-[36px] text-xs font-bold text-amber-900 bg-amber-100 rounded-lg"
+                        >
+                          推測「{CATEGORY_META[uncertainSuggestion.category.value].shortLabel}」を反映
+                        </button>
                       )}
-                      <span className="leading-snug">{aiMessage ?? '写真添付済み'}</span>
-                    </div>
-                  )}
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    {aiError && photoBlob && !aiBusy && (
-                      <button
-                        type="button"
-                        onClick={handleRetryAi}
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-800 hover:underline"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        再判定
-                      </button>
-                    )}
-                    {uncertainSuggestion && uncertainSuggestion.category.value !== 'unknown' && !aiBusy && (
-                      <button
-                        type="button"
-                        onClick={() => applyClassificationFields(uncertainSuggestion)}
-                        className="text-[11px] font-bold text-amber-800 hover:underline"
-                      >
-                        推測「{CATEGORY_META[uncertainSuggestion.category.value].shortLabel}」を仮反映
-                      </button>
-                    )}
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {aiError && photoBlob && !aiBusy ? (
+                    <button
+                      type="button"
+                      onClick={handleRetryAi}
+                      className="inline-flex items-center justify-center gap-1 min-h-[44px] text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      再判定
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="text-[11px] font-semibold text-teal-800 hover:underline"
+                      className="inline-flex items-center justify-center gap-1 min-h-[44px] text-xs font-semibold text-teal-800 bg-white border border-slate-200 rounded-xl whitespace-nowrap"
                     >
+                      <Camera className="w-3.5 h-3.5" />
                       撮り直す
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => galleryInputRef.current?.click()}
-                      className="text-[11px] font-semibold text-slate-700 hover:underline"
-                    >
-                      写真を選び直す
-                    </button>
-                    <button
-                      type="button"
-                      onClick={clearPhoto}
-                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-rose-700 hover:underline"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      削除
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-10 h-10 rounded-xl bg-teal-700 text-white flex items-center justify-center shrink-0">
-                    <Camera className="w-5 h-5" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900">
-                      写真からAI自動入力（任意）
-                    </div>
-                    <div className="text-[11px] text-slate-500 truncate">
-                      写真なしでも下のボタンで3タップ記録できます
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1 px-3 min-h-[38px] text-[11px] font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap"
-                  >
-                    <Camera className="w-3.5 h-3.5" />
-                    撮影
-                  </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => galleryInputRef.current?.click()}
-                    className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1 px-3 min-h-[38px] text-[11px] font-bold text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl whitespace-nowrap"
                   >
                     <Images className="w-3.5 h-3.5" />
-                    写真を選ぶ
+                    選び直す
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearPhoto}
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] text-xs font-semibold text-rose-700 bg-white border border-slate-200 rounded-xl whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    削除
                   </button>
                 </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-2 px-3 min-h-[48px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap"
+                >
+                  <Camera className="w-4 h-4 shrink-0" />
+                  <span>撮影してAI判定</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[48px] text-xs font-bold text-teal-900 bg-white border border-teal-200 hover:bg-teal-50 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap"
+                >
+                  <Images className="w-4 h-4 shrink-0" />
+                  <span>写真を選ぶ</span>
+                </button>
               </div>
             )}
             {aiError && !photoPreviewUrl && (
@@ -483,23 +548,24 @@ export function SurveyQuickLogSheet({
           </div>
 
           {validationError && (
-            <p role="alert" className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+            <p
+              role="alert"
+              className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2"
+            >
               {validationError}
             </p>
           )}
 
-          {/* 2. Category (One-Hand Chips) */}
-          <div className="space-y-2">
+          {/* 2. Category (One-Hand Thumb Grid) */}
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-slate-700">
-                1. ゴミの種類
-              </span>
+              <span className="text-xs font-bold text-slate-700">1. ゴミの種類</span>
               <button
                 type="button"
                 onClick={() => setShowAllCategories((v) => !v)}
-                className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-teal-800 hover:underline"
+                className="inline-flex items-center gap-0.5 px-2 min-h-[36px] -mr-2 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap"
               >
-                {showAllCategories ? '主要な6種に戻す' : 'すべての種類'}
+                {showAllCategories ? '主要6種' : 'すべて'}
                 {showAllCategories ? (
                   <ChevronUp className="w-3.5 h-3.5" />
                 ) : (
@@ -520,7 +586,7 @@ export function SurveyQuickLogSheet({
                       setValidationError(null);
                     }}
                     aria-pressed={active}
-                    className={`flex items-center gap-1.5 px-2.5 min-h-[44px] rounded-xl border text-left transition-colors ${
+                    className={`flex items-center gap-1.5 px-2 min-h-[46px] rounded-xl border text-left active:scale-[0.97] transition-all ${
                       active
                         ? 'bg-slate-900 border-slate-900 text-white'
                         : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
@@ -547,15 +613,15 @@ export function SurveyQuickLogSheet({
           </div>
 
           {/* 3. Micro-Spot Location */}
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-slate-700">2. あった場所</span>
               <button
                 type="button"
                 onClick={() => setShowAllSpots((v) => !v)}
-                className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-teal-800 hover:underline"
+                className="inline-flex items-center gap-0.5 px-2 min-h-[36px] -mr-2 text-xs font-semibold text-teal-800 hover:bg-teal-50 rounded-lg whitespace-nowrap"
               >
-                {showAllSpots ? '主要な6か所' : 'すべて表示'}
+                {showAllSpots ? '主要6か所' : 'すべて'}
                 {showAllSpots ? (
                   <ChevronUp className="w-3.5 h-3.5" />
                 ) : (
@@ -576,7 +642,7 @@ export function SurveyQuickLogSheet({
                       setEnvironment(spot.suggestedEnvironment);
                     }}
                     aria-pressed={active}
-                    className={`flex items-center justify-center gap-1 px-2 min-h-[44px] rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
+                    className={`flex items-center justify-center gap-1 px-2 min-h-[46px] rounded-xl border text-xs font-semibold active:scale-[0.97] transition-all whitespace-nowrap ${
                       active
                         ? 'bg-teal-700 border-teal-700 text-white'
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -596,10 +662,10 @@ export function SurveyQuickLogSheet({
           </div>
 
           {/* 4. Quantity Level */}
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700">3. ゴミの量</span>
-              <span className="text-[11px] text-slate-500">
+              <span className="text-xs font-medium text-slate-500">
                 {QUANTITY_META[quantityLevel].label}
               </span>
             </div>
@@ -613,7 +679,7 @@ export function SurveyQuickLogSheet({
                     data-testid={`quick-qty-${q.id}`}
                     onClick={() => setQuantityLevel(q.id)}
                     aria-pressed={active}
-                    className={`py-2 px-1 min-h-[44px] rounded-xl border text-xs font-bold transition-colors whitespace-nowrap ${
+                    className={`py-2 px-1 min-h-[46px] rounded-xl border text-xs font-bold active:scale-[0.97] transition-all whitespace-nowrap ${
                       active
                         ? 'bg-teal-700 border-teal-700 text-white'
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -626,77 +692,102 @@ export function SurveyQuickLogSheet({
             </div>
           </div>
 
-          {/* 5. Inquiry Context Tags (Why is litter here?) */}
-          <div className="space-y-2">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-xs font-bold text-slate-700">
-                4. なぜここに？気づきタグ（任意・複数可）
+          {/* 5. Collapsible Context Tags & Memo (Keeps primary recording 1-screen on phones) */}
+          <div className="border-t border-slate-100 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowDetails((v) => !v)}
+              aria-expanded={showDetails}
+              className="w-full min-h-[44px] flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900"
+            >
+              <span>
+                気づきタグ・メモを追加（任意）
+                {detailCount > 0 ? ` · ${detailCount}件` : ''}
               </span>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {SURVEY_CONTEXT_TAG_LIST.map((tag) => {
-                const active = contextTags.includes(tag.id);
-                return (
-                  <button
-                    key={tag.id}
-                    type="button"
-                    data-testid={`quick-tag-${tag.id}`}
-                    onClick={() => toggleContextTag(tag.id)}
-                    aria-pressed={active}
-                    className={`px-2.5 py-2 min-h-[42px] rounded-xl border text-left text-xs font-semibold transition-colors flex items-center justify-between gap-1.5 ${
-                      active
-                        ? 'bg-amber-50 border-amber-500 text-amber-950'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span className="truncate">{tag.shortLabel}</span>
-                    {active && <Check className="w-3.5 h-3.5 text-amber-700 shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-            <div>
-              <label htmlFor="quick-log-memo" className="sr-only">
-                現場メモ
-              </label>
-              <input
-                id="quick-log-memo"
-                type="text"
-                maxLength={160}
-                value={comment}
-                onChange={(e) => setComment(e.target.value)}
-                placeholder="一言メモ（例：通学路の植え込み奥に空き缶が溜まっている）"
-                className="w-full px-3 py-2.5 min-h-[44px] text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-              />
-            </div>
+              {showDetails ? (
+                <ChevronUp className="w-4 h-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400" />
+              )}
+            </button>
+
+            {showDetails && (
+              <div className="pt-2 space-y-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SURVEY_CONTEXT_TAG_LIST.map((tag) => {
+                    const active = contextTags.includes(tag.id);
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        data-testid={`quick-tag-${tag.id}`}
+                        onClick={() => toggleContextTag(tag.id)}
+                        aria-pressed={active}
+                        className={`px-2.5 py-2 min-h-[44px] rounded-xl border text-left text-xs font-semibold transition-colors flex items-center justify-between gap-1.5 ${
+                          active
+                            ? 'bg-amber-50 border-amber-500 text-amber-950'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="truncate">{tag.shortLabel}</span>
+                        {active && <Check className="w-3.5 h-3.5 text-amber-700 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div>
+                  <label htmlFor="quick-log-memo" className="sr-only">
+                    現場メモ
+                  </label>
+                  <input
+                    id="quick-log-memo"
+                    type="text"
+                    maxLength={160}
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    placeholder="一言メモ（例：植え込み奥に空き缶あり）"
+                    className="w-full px-3 py-2.5 min-h-[44px] text-base sm:text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Sticky Bottom Save Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-white flex items-center justify-between gap-3">
-          <div className="min-w-0 text-xs text-slate-600 truncate">
-            <span className="font-bold text-slate-900">
-              {category ? CATEGORY_META[category].shortLabel : '未選択'}
-            </span>
-            {' · '}
-            {MICRO_SPOT_META[spotType].shortLabel}
-            {' · '}
-            {QUANTITY_META[quantityLevel].shortLabel}
+        {/* Sticky Thumb-Zone Save Footer with Safe-Area Padding */}
+        <div className="px-4 sm:px-5 pt-3 pb-sheet-safe border-t border-slate-200 bg-white space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-700 cursor-pointer select-none whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={keepOpenAfterSave}
+                onChange={(e) => setKeepOpenAfterSave(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <span>続けて記録</span>
+            </label>
+
+            <button
+              type="button"
+              data-testid="quick-log-submit-btn"
+              onClick={() => void handleSave()}
+              disabled={saving}
+              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-5 min-h-[48px] text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] disabled:opacity-50 rounded-xl transition-all whitespace-nowrap"
+            >
+              {saving ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Save className="w-4 h-4" />
+              )}
+              <span>
+                {saving
+                  ? '記録中…'
+                  : keepOpenAfterSave
+                    ? '記録して次へ'
+                    : '地図に記録する'}
+              </span>
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="quick-log-submit-btn"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="inline-flex items-center justify-center gap-1.5 px-5 min-h-[48px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap shrink-0"
-          >
-            {saving ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Save className="w-4 h-4" />
-            )}
-            {saving ? '記録中…' : '地図に記録する'}
-          </button>
         </div>
       </div>
     </div>

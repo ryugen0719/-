@@ -274,6 +274,7 @@ async function ensureUserProfileInternal(user: User): Promise<UserProfile> {
         displayName: String(data.displayName ?? fallbackProfile.displayName),
         anonymousId: String(data.anonymousId ?? fallbackProfile.anonymousId),
         role: isExactBootstrapAdmin ? 'admin' : data.role === 'admin' ? 'admin' : 'participant',
+        preferAnonymousRanking: Boolean(data.preferAnonymousRanking),
         email: user.email ?? undefined,
         createdAt: toIsoString(data.createdAt),
       };
@@ -348,6 +349,20 @@ export async function updateUserDisplayName(uid: string, displayName: string): P
   try {
     await updateDoc(doc(db, 'users', uid), {
       displayName: displayName.trim().slice(0, 60),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateUserRankingAnonymousPreference(
+  uid: string,
+  preferAnonymousRanking: boolean,
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      preferAnonymousRanking: Boolean(preferAnonymousRanking),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

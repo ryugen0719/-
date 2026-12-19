@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -26,8 +26,10 @@ import {
   type LitterReport,
   type SurveyArea,
   type SurveySession,
+  type UserProfile,
 } from '../types/litter';
 import { computeAnalyticsSummary } from '../utils/litterAnalytics';
+import type { WalkedTrack } from '../utils/walkedTracks';
 import {
   DEFAULT_ANALYTICS_SLICE,
   sliceAnalyticsReports,
@@ -40,11 +42,13 @@ import {
   CrossTabFactorsLens,
   TemporalCleanupLens,
 } from './AnalyticsDetailPanels';
+import { RankingPanel } from './RankingPanel';
 
-type AnalyticsLensTab = 'overview' | 'crosstab' | 'temporal' | 'compare';
+export type AnalyticsLensTab = 'overview' | 'crosstab' | 'temporal' | 'compare' | 'ranking';
 
 const LENS_TABS: Array<{ id: AnalyticsLensTab; label: string }> = [
   { id: 'overview', label: '全体傾向・分布' },
+  { id: 'ranking', label: 'ランキング' },
   { id: 'crosstab', label: 'クロス集計・要因' },
   { id: 'temporal', label: '時系列・清掃効果' },
   { id: 'compare', label: '比較・調査効率' },
@@ -61,22 +65,42 @@ interface AnalyticsViewProps {
   reports: LitterReport[];
   areas: SurveyArea[];
   sessions: SurveySession[];
+  walkedTracks?: WalkedTrack[];
+  currentUserId?: string;
+  currentUserProfile?: UserProfile | null;
+  isSignedIn?: boolean;
+  onSignIn?: () => Promise<void>;
   onExportCsv: (subset?: LitterReport[]) => void;
   onFocusLocationOnMap: (lat: number, lng: number) => void;
   onNavigateRegister?: () => void;
+  onStartSurvey?: () => void;
+  initialLens?: AnalyticsLensTab;
+  initialLensSignal?: number;
 }
 
 export function AnalyticsView({
   reports,
   areas,
   sessions,
+  walkedTracks = [],
+  currentUserId = 'local-participant',
+  currentUserProfile = null,
+  isSignedIn = false,
+  onSignIn,
   onExportCsv,
   onFocusLocationOnMap,
   onNavigateRegister,
+  onStartSurvey,
+  initialLens = 'overview',
+  initialLensSignal = 0,
 }: AnalyticsViewProps) {
-  const [activeLens, setActiveLens] = useState<AnalyticsLensTab>('overview');
+  const [activeLens, setActiveLens] = useState<AnalyticsLensTab>(initialLens);
   const [slice, setSlice] = useState<AnalyticsSliceFilter>(DEFAULT_ANALYTICS_SLICE);
   const [metric, setMetric] = useState<AnalyticsMetricBasis>('items');
+
+  useEffect(() => {
+    setActiveLens(initialLens);
+  }, [initialLens, initialLensSignal]);
 
   const totalActiveCount = useMemo(
     () => reports.filter((r) => r.status !== 'archived').length,
@@ -193,6 +217,47 @@ export function AnalyticsView({
         </button>
       </div>
 
+      {/* Top Analytical & Ranking Lens Tabs (always reachable, even before first litter report) */}
+      <div
+        role="tablist"
+        aria-label="分析ビュー切替"
+        className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto"
+      >
+        {LENS_TABS.map((tab) => {
+          const active = activeLens === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`analytics-tab-${tab.id}`}
+              onClick={() => setActiveLens(tab.id)}
+              className={`px-4 py-2.5 min-h-[44px] text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                active
+                  ? 'border-teal-700 text-teal-800'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeLens === 'ranking' ? (
+        <RankingPanel
+          reports={reports}
+          walkedTracks={walkedTracks}
+          currentUserId={currentUserId}
+          currentUserProfile={currentUserProfile}
+          isSignedIn={isSignedIn}
+          onSignIn={onSignIn}
+          onNavigateRegister={onNavigateRegister}
+          onStartSurvey={onStartSurvey}
+        />
+      ) : (
+        <>
       {/* Persistent Global Slice & Metric Bar */}
       {totalActiveCount > 0 && (
         <section
@@ -397,33 +462,6 @@ export function AnalyticsView({
         </section>
       ) : (
         <>
-          {/* 4 Analytical Lens Tabs */}
-          <div
-            role="tablist"
-            aria-label="分析ビュー切替"
-            className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto"
-          >
-            {LENS_TABS.map((tab) => {
-              const active = activeLens === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveLens(tab.id)}
-                  className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'border-teal-700 text-teal-800'
-                      : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
           {/* Lens 1: Overview & Distribution */}
           {activeLens === 'overview' && (
             <div className="space-y-6">
@@ -777,6 +815,8 @@ export function AnalyticsView({
               byAreaEffort={summary.byAreaEffort}
             />
           )}
+        </>
+      )}
         </>
       )}
     </div>

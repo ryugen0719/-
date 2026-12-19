@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
+  Award,
   CheckCircle2,
   Clock,
   Cloud,
   Download,
   Edit3,
+  EyeOff,
   HardDrive,
   Loader2,
   LogIn,
@@ -16,6 +19,7 @@ import {
   Search,
   Shield,
   Trash2,
+  Trophy,
   X,
 } from 'lucide-react';
 import {
@@ -33,6 +37,8 @@ import {
   type UserProfile,
 } from '../types/litter';
 import { isLocalPhotoRef } from '../utils/localPhotoStore';
+import { computeCommunityRanking } from '../utils/ranking';
+import type { WalkedTrack } from '../utils/walkedTracks';
 import { PWAInstallCard } from './PWAInstallCard';
 import { ReportImage } from './ReportImage';
 
@@ -48,7 +54,10 @@ interface MyPageViewProps {
   onClearAuthError?: () => void;
   onSignOut: () => Promise<void>;
   onUpdateDisplayName: (name: string) => Promise<void>;
+  onUpdatePreferAnonymousRanking?: (preferAnonymous: boolean) => Promise<void>;
+  onOpenRanking?: () => void;
   reports: LitterReport[];
+  walkedTracks?: WalkedTrack[];
   areas: SurveyArea[];
   sessions: SurveySession[];
   onSelectReport: (report: LitterReport) => void;
@@ -84,7 +93,10 @@ export function MyPageView({
   onClearAuthError,
   onSignOut,
   onUpdateDisplayName,
+  onUpdatePreferAnonymousRanking,
+  onOpenRanking,
   reports,
+  walkedTracks = [],
   areas,
   sessions,
   onSelectReport,
@@ -98,6 +110,7 @@ export function MyPageView({
 }: MyPageViewProps) {
   const [nameInput, setNameInput] = useState(userProfile?.displayName ?? '');
   const [savingName, setSavingName] = useState(false);
+  const [savingAnonPref, setSavingAnonPref] = useState(false);
 
   // Survey session form
   const [sessionAreaId, setSessionAreaId] = useState(areas[0]?.id ?? 'area-1');
@@ -125,6 +138,20 @@ export function MyPageView({
   }, [areas, sessionAreaId]);
 
   const myUserId = userProfile?.uid ?? 'local-participant';
+  const myRanking = useMemo(
+    () =>
+      computeCommunityRanking({
+        reports,
+        walkedTracks,
+        period: 'month',
+        metric: 'overall',
+        currentUserId: myUserId,
+        currentUserProfile: userProfile,
+      }),
+    [reports, walkedTracks, myUserId, userProfile],
+  );
+  const unlockedBadgeCount = myRanking.allTimeCurrentUserBadges.filter((b) => b.unlocked).length;
+
   const myReports = useMemo(
     () =>
       reports
@@ -295,26 +322,98 @@ export function MyPageView({
         )}
 
         {isSignedIn && (
-          <form
-            onSubmit={handleSaveName}
-            className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2"
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <form onSubmit={handleSaveName} className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                maxLength={40}
+                placeholder="表示名（ニックネーム）"
+                className="px-3 py-2 min-h-[42px] text-base sm:text-xs border border-slate-300 rounded-xl bg-white min-w-[200px]"
+              />
+              <button
+                type="submit"
+                disabled={savingName}
+                className="px-3.5 py-2 min-h-[42px] text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-xl whitespace-nowrap"
+              >
+                表示名を更新
+              </button>
+            </form>
+
+            {onUpdatePreferAnonymousRanking && userProfile && (
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200/80 cursor-pointer min-h-[44px]">
+                <div className="flex items-start gap-2 min-w-0">
+                  <EyeOff className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="text-xs">
+                    <div className="font-semibold text-slate-900">
+                      ランキングや今後の投稿で匿名ID（{userProfile.anonymousId}）を優先表示する
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      ONにすると新規記録とランキングの自分の名前が匿名IDで表示されます。
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(userProfile.preferAnonymousRanking)}
+                  disabled={savingAnonPref}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setSavingAnonPref(true);
+                    try {
+                      await onUpdatePreferAnonymousRanking(next);
+                    } finally {
+                      setSavingAnonPref(false);
+                    }
+                  }}
+                  className="w-5 h-5 accent-teal-700 rounded shrink-0"
+                />
+              </label>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Personal Ranking & Badges Summary */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Trophy className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-slate-900">あなたの今月ランキング・実績バッジ</h2>
+          </div>
+          <div className="text-xs text-slate-600 tabular-nums">
+            {myRanking.currentUserEntry ? (
+              <>
+                今月 <strong className="text-slate-900">{myRanking.currentUserEntry.rank}位</strong>
+                （{myRanking.currentUserEntry.score.toLocaleString()} pt） ·{' '}
+                {myRanking.nextRankGap.summaryText}
+              </>
+            ) : (
+              '今月の記録はまだありません。ゴミ記録または通った道の共有でランクインできます。'
+            )}
+          </div>
+          <div className="inline-flex items-center gap-1.5 text-xs text-teal-800 font-medium tabular-nums pt-0.5">
+            <Award className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              実績バッジ {unlockedBadgeCount} / {myRanking.allTimeCurrentUserBadges.length} 獲得
+            </span>
+            {myRanking.nextClosestBadge && (
+              <span className="text-slate-500 font-normal">
+                · 次：{myRanking.nextClosestBadge.title}（{myRanking.nextClosestBadge.progressText}）
+              </span>
+            )}
+          </div>
+        </div>
+        {onOpenRanking && (
+          <button
+            type="button"
+            onClick={onOpenRanking}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap shrink-0"
           >
-            <input
-              type="text"
-              value={nameInput}
-              onChange={(e) => setNameInput(e.target.value)}
-              maxLength={40}
-              placeholder="表示名（ニックネーム）"
-              className="px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white min-w-[200px]"
-            />
-            <button
-              type="submit"
-              disabled={savingName}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-xl whitespace-nowrap"
-            >
-              表示名を更新
-            </button>
-          </form>
+            ランキングを開く
+            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          </button>
         )}
       </section>
 

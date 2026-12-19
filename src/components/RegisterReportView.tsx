@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   AlertTriangle,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
+  Edit3,
   LocateFixed,
   MapPin,
   Minus,
@@ -123,6 +125,24 @@ const CATEGORY_GROUPS_WITH_ITEMS = CATEGORY_GROUP_LIST.map((group) => ({
   items: CATEGORY_LIST.filter((c) => c.group === group.id),
 }));
 
+const MOBILE_TOP_SPOTS: MicroSpotType[] = [
+  'roadside',
+  'drain',
+  'grass',
+  'vending_bin',
+  'fence',
+  'bench',
+];
+
+const MOBILE_TOP_CATEGORIES: LitterCategory[] = [
+  'pet_bottle',
+  'tobacco',
+  'plastic',
+  'metal',
+  'paper',
+  'food',
+];
+
 function toDatetimeLocalValue(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -212,6 +232,12 @@ export function RegisterReportView({
 
   // UI toggles
   const [showAdvanced, setShowAdvanced] = useState<boolean>(Boolean(editingReport));
+  const [showAllMobileSpots, setShowAllMobileSpots] = useState<boolean>(
+    Boolean(editingReport?.spotType && !MOBILE_TOP_SPOTS.includes(editingReport.spotType)),
+  );
+  const [showAllMobileCategories, setShowAllMobileCategories] = useState<boolean>(
+    Boolean(editingReport?.category && !MOBILE_TOP_CATEGORIES.includes(editingReport.category)),
+  );
   const [continueAfterSubmit, setContinueAfterSubmit] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitErrors, setSubmitErrors] = useState<Record<string, string>>({});
@@ -230,6 +256,26 @@ export function RegisterReportView({
       classifyAbortRef.current?.abort();
     };
   }, []);
+
+  // Auto-acquire GPS once when opening manual mode without a preset coordinate
+  useEffect(() => {
+    if (registerMode !== 'manual' || editingReport || initialLocation || !navigator.geolocation) {
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLatitude(Number(pos.coords.latitude.toFixed(6)));
+        setLongitude(Number(pos.coords.longitude.toFixed(6)));
+        setLocationMessage(`現在地（約${Math.round(pos.coords.accuracy)}m）`);
+        setLocating(false);
+      },
+      () => {
+        setLocating(false);
+      },
+      { enableHighAccuracy: true, timeout: 6000 },
+    );
+  }, [registerMode, editingReport, initialLocation]);
 
   useEffect(() => {
     if (areaTouchedManually) return;
@@ -395,6 +441,8 @@ export function RegisterReportView({
     if (result.noLitterWarning) return;
     setSpotType(result.spotType.value);
     setCategory(result.category.value);
+    if (!MOBILE_TOP_SPOTS.includes(result.spotType.value)) setShowAllMobileSpots(true);
+    if (!MOBILE_TOP_CATEGORIES.includes(result.category.value)) setShowAllMobileCategories(true);
     setQuantityLevel(result.quantityLevel.value);
     setCount(null);
     setCountType('visual');
@@ -441,6 +489,14 @@ export function RegisterReportView({
       setPhotoBlob(compressed.blob);
       setPhotoPreviewUrl(compressed.previewUrl);
       setExistingImageUrl(undefined);
+      if (compressed.exifLocation) {
+        setLatitude(Number(compressed.exifLocation.lat.toFixed(6)));
+        setLongitude(Number(compressed.exifLocation.lng.toFixed(6)));
+        setLocationMessage('写真の撮影位置を反映しました');
+      }
+      if (compressed.exifCapturedAt) {
+        setObservedAtLocal(toDatetimeLocalValue(compressed.exifCapturedAt));
+      }
       setPhotoMetaText(`圧縮済 ${compressed.sizeKb}KB（EXIF除去済）`);
       await runAiClassify(compressed.blob);
     } catch (err) {
@@ -572,6 +628,24 @@ export function RegisterReportView({
   };
 
   const isReadyToSubmit = Boolean(spotType && category && quantityLevel && environment);
+  const missingCount =
+    (spotType ? 0 : 1) +
+    (category ? 0 : 1) +
+    (quantityLevel ? 0 : 1) +
+    (environment ? 0 : 1);
+
+  const scrollToFirstMissing = () => {
+    const targetRef = !spotType
+      ? spotSectionRef
+      : !category
+        ? categorySectionRef
+        : !quantityLevel
+          ? quantitySectionRef
+          : !environment
+            ? envSectionRef
+            : null;
+    targetRef?.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
 
   const handleBatchSubmit = async (
     batchItems: BatchRegisterSubmitItem[],
@@ -598,31 +672,59 @@ export function RegisterReportView({
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-3 sm:px-6 pt-4 pb-36 lg:pb-12">
-      {/* Minimal Single-Row Header */}
-      <div className="flex items-center justify-between gap-3 mb-4">
-        <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
-          {editingReport ? '記録を編集' : 'ゴミを登録'}
-        </h1>
+    <div className="max-w-5xl mx-auto px-3 sm:px-6 pt-3 sm:pt-4 pb-36 lg:pb-12">
+      {/* Smartphone-Friendly Header & 2-Way Segmented Mode Switch */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-3.5 sm:mb-4">
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
+            {editingReport ? '記録を編集' : 'ゴミを登録'}
+          </h1>
+          {editingReport && (
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              className="px-3.5 min-h-[44px] text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 whitespace-nowrap"
+            >
+              キャンセル
+            </button>
+          )}
+        </div>
 
-        {editingReport ? (
-          <button
-            type="button"
-            onClick={onCancelEdit}
-            className="px-3.5 min-h-[40px] text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 whitespace-nowrap"
+        {!editingReport && (
+          <div
+            role="tablist"
+            aria-label="登録方法の切替"
+            className="grid grid-cols-2 gap-1 p-1 bg-slate-200/80 rounded-xl sm:w-auto sm:min-w-[280px]"
           >
-            キャンセル
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() =>
-              setRegisterMode((prev) => (prev === 'bulk_photo' ? 'manual' : 'bulk_photo'))
-            }
-            className="px-3.5 min-h-[40px] text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap"
-          >
-            {registerMode === 'bulk_photo' ? '写真なしで手動入力' : '写真からまとめて登録'}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={registerMode === 'bulk_photo'}
+              onClick={() => setRegisterMode('bulk_photo')}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 min-h-[40px] text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
+                registerMode === 'bulk_photo'
+                  ? 'bg-white text-teal-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              写真で記録
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={registerMode === 'manual'}
+              onClick={() => setRegisterMode('manual')}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 min-h-[40px] text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
+                registerMode === 'manual'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Edit3 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              手動で記録
+            </button>
+          </div>
         )}
       </div>
 
@@ -642,7 +744,33 @@ export function RegisterReportView({
           onNavigateTab={onNavigateTab}
         />
       ) : (
-        <form onSubmit={handleFormSubmit} className="space-y-4">
+        <form onSubmit={handleFormSubmit} className="space-y-3.5 sm:space-y-4">
+          {/* Quick 4-Field Progress Strip (Tap to jump to any missing field on mobile) */}
+          <div className="grid grid-cols-4 gap-1.5">
+            {[
+              { label: '場所', done: Boolean(spotType), ref: spotSectionRef },
+              { label: '種類', done: Boolean(category), ref: categorySectionRef },
+              { label: '量', done: Boolean(quantityLevel), ref: quantitySectionRef },
+              { label: '環境', done: Boolean(environment), ref: envSectionRef },
+            ].map((step) => (
+              <button
+                key={step.label}
+                type="button"
+                onClick={() =>
+                  step.ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                }
+                className={`inline-flex items-center justify-center gap-1 min-h-[40px] px-2 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
+                  step.done
+                    ? 'bg-teal-50 border-teal-200 text-teal-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                {step.done && <Check className="w-3.5 h-3.5 text-teal-700 shrink-0" />}
+                <span>{step.label}</span>
+              </button>
+            ))}
+          </div>
+
           {/* Unified Calm Form Sheet */}
           <section className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
             {/* Photo AI Auto-Classification */}
@@ -662,13 +790,13 @@ export function RegisterReportView({
             />
 
             {/* Location Strip */}
-            <div className="p-4 sm:p-5 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="p-3.5 sm:p-5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 text-xs">
-                  <div className="font-semibold text-slate-900">
+                  <div className="font-semibold text-slate-900 truncate">
                     {areas.find((a) => a.id === areaId)?.name ?? '調査エリア'}
                   </div>
-                  <div className="text-slate-500 tabular-nums mt-0.5">
+                  <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {latitude.toFixed(5)}, {longitude.toFixed(5)}
                     {locationMessage ? ` · ${locationMessage}` : ''}
                   </div>
@@ -678,18 +806,18 @@ export function RegisterReportView({
                     type="button"
                     onClick={handleGetGps}
                     disabled={locating}
-                    className="inline-flex items-center gap-1.5 px-3 min-h-[40px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
                   >
-                    <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
+                    <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>{locating ? '取得中…' : '現在地'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowMapPicker((v) => !v)}
-                    className="inline-flex items-center gap-1 px-3 min-h-[40px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-1 px-3 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 active:scale-95 rounded-xl transition-all whitespace-nowrap"
                   >
-                    <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{showMapPicker ? '地図を閉じる' : '地図'}</span>
+                    <MapPin className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{showMapPicker ? '閉じる' : '地図'}</span>
                   </button>
                 </div>
               </div>
@@ -710,22 +838,69 @@ export function RegisterReportView({
               )}
             </div>
 
-            {/* 1. Spot (Grouped by Accumulation/Outflow Mechanism) */}
-            <div ref={spotSectionRef} className="p-4 sm:p-5 space-y-3">
-              <div className="flex items-baseline justify-between gap-2">
-                <h2 className="text-xs font-bold text-slate-500">
-                  場所 <span className="text-rose-600">*</span>
+            {/* 1. Spot (Top 6 fast grid on mobile with 1-tap expand; full groups on desktop) */}
+            <div ref={spotSectionRef} className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-bold text-slate-600">
+                  1. 落ちていた場所 <span className="text-rose-600">*</span>
                 </h2>
-                {spotType && (
-                  <span className="text-xs font-semibold text-slate-900">
-                    {MICRO_SPOT_META[spotType].label}
-                    <span className="text-slate-400 font-normal ml-1">
-                      ({SPOT_GROUP_META[MICRO_SPOT_META[spotType].group].shortLabel})
+                <div className="flex items-center gap-2">
+                  {spotType && (
+                    <span className="text-xs font-semibold text-slate-900">
+                      {MICRO_SPOT_META[spotType].shortLabel}
+                      <span className="hidden sm:inline text-slate-400 font-normal ml-1">
+                        ({SPOT_GROUP_META[MICRO_SPOT_META[spotType].group].shortLabel})
+                      </span>
                     </span>
-                  </span>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAllMobileSpots((v) => !v)}
+                    className="sm:hidden inline-flex items-center gap-0.5 px-2 min-h-[36px] -mr-2 text-xs font-semibold text-teal-800 rounded-lg whitespace-nowrap"
+                  >
+                    {showAllMobileSpots ? '主要6か所' : `すべて(${MICRO_SPOT_LIST.length})`}
+                    {showAllMobileSpots ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
-              <div className="space-y-3">
+
+              {/* Mobile Compact Top-6 Grid (when not expanded) */}
+              {!showAllMobileSpots && (
+                <div className="grid grid-cols-3 gap-2 sm:hidden">
+                  {MOBILE_TOP_SPOTS.map((spotId) => {
+                    const item = MICRO_SPOT_META[spotId];
+                    const selected = spotType === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectSpot(item.id)}
+                        aria-pressed={selected}
+                        className={`flex items-center justify-center gap-1.5 px-2 min-h-[48px] rounded-xl border text-xs font-semibold active:scale-[0.97] transition-all whitespace-nowrap ${
+                          selected
+                            ? 'bg-teal-700 border-teal-700 text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <MicroSpotIcon
+                          spotType={item.id}
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            selected ? 'text-white' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">{item.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Full Grouped Grid (always on sm:, or on mobile when expanded) */}
+              <div className={`${showAllMobileSpots ? 'block' : 'hidden sm:block'} space-y-3`}>
                 {SPOT_GROUPS_WITH_ITEMS.map(({ group, items }) => (
                   <div key={group.id} className="space-y-1.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
@@ -749,7 +924,7 @@ export function RegisterReportView({
                             type="button"
                             onClick={() => handleSelectSpot(item.id)}
                             aria-pressed={selected}
-                            className={`flex items-center justify-center gap-1.5 px-2 min-h-[44px] rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
+                            className={`flex items-center justify-center gap-1.5 px-2 min-h-[46px] rounded-xl border text-xs font-semibold active:scale-[0.97] transition-all whitespace-nowrap ${
                               selected
                                 ? 'bg-teal-700 border-teal-700 text-white'
                                 : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
@@ -774,19 +949,81 @@ export function RegisterReportView({
               )}
             </div>
 
-            {/* 2. Category (Grouped into 4 Analytical Litter Groups) */}
-            <div ref={categorySectionRef} className="p-4 sm:p-5 space-y-3">
-              <div className="flex items-baseline justify-between gap-2">
-                <h2 className="text-xs font-bold text-slate-500">
-                  ゴミの種類 <span className="text-rose-600">*</span>
+            {/* 2. Category (Top 6 fast grid on mobile with 1-tap expand; full groups on desktop) */}
+            <div ref={categorySectionRef} className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-bold text-slate-600">
+                  2. ゴミの種類 <span className="text-rose-600">*</span>
                 </h2>
-                {category && (
-                  <span className="text-xs font-semibold text-slate-900">
-                    {CATEGORY_META[category].label}
-                  </span>
-                )}
+                <div className="flex items-center gap-2">
+                  {category && (
+                    <span className="text-xs font-semibold text-slate-900">
+                      {CATEGORY_META[category].label}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAllMobileCategories((v) => !v)}
+                    className="sm:hidden inline-flex items-center gap-0.5 px-2 min-h-[36px] -mr-2 text-xs font-semibold text-teal-800 rounded-lg whitespace-nowrap"
+                  >
+                    {showAllMobileCategories ? '主要6種' : `すべて(${CATEGORY_LIST.length})`}
+                    {showAllMobileCategories ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
-              <div className="space-y-3">
+
+              {/* Mobile Compact Top-6 Grid (when not expanded) */}
+              {!showAllMobileCategories && (
+                <div className="grid grid-cols-2 gap-2 sm:hidden">
+                  {MOBILE_TOP_CATEGORIES.map((catId) => {
+                    const cat = CATEGORY_META[catId];
+                    const selected = category === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          setCategory(cat.id);
+                          markOverridden('category');
+                          setSubmitErrors((prev) => {
+                            const next = { ...prev };
+                            delete next.category;
+                            return next;
+                          });
+                        }}
+                        aria-pressed={selected}
+                        className={`flex items-center gap-2 px-2.5 min-h-[48px] rounded-xl border text-left active:scale-[0.98] transition-all ${
+                          selected
+                            ? 'bg-slate-900 border-slate-900 text-white'
+                            : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: selected ? cat.color : cat.bgSoft,
+                            color: selected ? '#FFFFFF' : cat.textColor,
+                          }}
+                        >
+                          {selected ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <CategoryIcon category={cat.id} className="w-3.5 h-3.5" />
+                          )}
+                        </span>
+                        <span className="text-xs font-semibold truncate">{cat.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Full Grouped Grid (always on sm:, or on mobile when expanded) */}
+              <div className={`${showAllMobileCategories ? 'block' : 'hidden sm:block'} space-y-3`}>
                 {CATEGORY_GROUPS_WITH_ITEMS.map(({ group, items }) => (
                   <div key={group.id} className="space-y-1.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
@@ -818,7 +1055,7 @@ export function RegisterReportView({
                               });
                             }}
                             aria-pressed={selected}
-                            className={`flex items-center gap-2 px-2.5 min-h-[46px] rounded-xl border text-left transition-colors ${
+                            className={`flex items-center gap-2 px-2.5 min-h-[48px] rounded-xl border text-left active:scale-[0.98] transition-all ${
                               selected
                                 ? 'bg-slate-900 border-slate-900 text-white'
                                 : 'bg-white border-slate-200 text-slate-800 hover:border-slate-300 hover:bg-slate-50'
@@ -851,10 +1088,10 @@ export function RegisterReportView({
             </div>
 
             {/* 3. Quantity */}
-            <div ref={quantitySectionRef} className="p-4 sm:p-5 space-y-3">
+            <div ref={quantitySectionRef} className="p-3.5 sm:p-5 space-y-2.5 sm:space-y-3">
               <div className="flex items-baseline justify-between gap-2">
-                <h2 className="text-xs font-bold text-slate-500">
-                  量 <span className="text-rose-600">*</span>
+                <h2 className="text-xs font-bold text-slate-600">
+                  3. ゴミの量 <span className="text-rose-600">*</span>
                 </h2>
                 {quantityLevel && (
                   <span className="text-xs font-semibold text-slate-900 tabular-nums">
@@ -885,7 +1122,7 @@ export function RegisterReportView({
                         });
                       }}
                       aria-pressed={selected}
-                      className={`py-2.5 px-2 min-h-[48px] rounded-xl border text-center transition-colors ${
+                      className={`py-2.5 px-2 min-h-[50px] rounded-xl border text-center active:scale-[0.98] transition-all ${
                         selected
                           ? 'bg-teal-700 border-teal-700 text-white'
                           : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
@@ -911,18 +1148,18 @@ export function RegisterReportView({
                     onClick={() => handleStepCount(-1)}
                     disabled={!count || count <= 0}
                     aria-label="個数を1減らす"
-                    className="w-10 h-10 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center text-slate-800"
+                    className="w-11 h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 active:scale-95 disabled:opacity-40 flex items-center justify-center text-slate-800"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
-                  <span className="min-w-[48px] text-center text-sm font-bold tabular-nums text-slate-900">
+                  <span className="min-w-[52px] text-center text-sm font-bold tabular-nums text-slate-900">
                     {count !== null ? `${count}個` : '未指定'}
                   </span>
                   <button
                     type="button"
                     onClick={() => handleStepCount(1)}
                     aria-label="個数を1増やす"
-                    className="w-10 h-10 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 flex items-center justify-center text-teal-800"
+                    className="w-11 h-11 rounded-xl border border-teal-300 bg-teal-50 hover:bg-teal-100 active:scale-95 flex items-center justify-center text-teal-800"
                   >
                     <Plus className="w-4 h-4" />
                   </button>
@@ -936,10 +1173,10 @@ export function RegisterReportView({
             </div>
 
             {/* 4. Surrounding Environment */}
-            <div ref={envSectionRef} className="p-4 sm:p-5 space-y-2.5">
+            <div ref={envSectionRef} className="p-3.5 sm:p-5 space-y-2.5">
               <div className="flex items-baseline justify-between gap-2">
-                <h2 className="text-xs font-bold text-slate-500">
-                  まわりの環境 <span className="text-rose-600">*</span>
+                <h2 className="text-xs font-bold text-slate-600">
+                  4. まわりの環境 <span className="text-rose-600">*</span>
                 </h2>
                 {environment && (
                   <span className="text-xs font-semibold text-slate-900">
@@ -965,7 +1202,7 @@ export function RegisterReportView({
                         });
                       }}
                       aria-pressed={selected}
-                      className={`px-3 min-h-[44px] rounded-xl border text-xs font-semibold text-center transition-colors ${
+                      className={`px-3 min-h-[46px] rounded-xl border text-xs font-semibold text-center active:scale-[0.98] transition-all ${
                         selected
                           ? 'bg-teal-700 border-teal-700 text-white'
                           : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -982,12 +1219,12 @@ export function RegisterReportView({
             </div>
 
             {/* 5. Collapsible Additional Conditions & Memo */}
-            <div className="px-4 sm:px-5 py-3">
+            <div className="px-3.5 sm:px-5 py-2.5 sm:py-3">
               <button
                 type="button"
                 onClick={() => setShowAdvanced((v) => !v)}
                 aria-expanded={showAdvanced}
-                className="w-full min-h-[42px] flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900"
+                className="w-full min-h-[44px] flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900"
               >
                 <span>詳細条件・メモ（任意）</span>
                 {showAdvanced ? (
@@ -1010,7 +1247,7 @@ export function RegisterReportView({
                         onChange={(e) => setSubCategory(e.target.value)}
                         maxLength={80}
                         placeholder="例：ペットボトル、吸い殻"
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       />
                     </div>
                     <div>
@@ -1023,7 +1260,7 @@ export function RegisterReportView({
                           setAreaId(e.target.value);
                           setAreaTouchedManually(true);
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       >
                         {areas.map((area) => (
                           <option key={area.id} value={area.id}>
@@ -1045,7 +1282,7 @@ export function RegisterReportView({
                           setCondition(e.target.value as LitterCondition);
                           markOverridden('condition');
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       >
                         {Object.entries(CONDITION_LABELS).map(([k, label]) => (
                           <option key={k} value={k}>
@@ -1061,7 +1298,7 @@ export function RegisterReportView({
                       <select
                         value={countType}
                         onChange={(e) => setCountType(e.target.value as CountType)}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       >
                         {Object.entries(COUNT_TYPE_LABELS).map(([k, label]) => (
                           <option key={k} value={k}>
@@ -1078,7 +1315,7 @@ export function RegisterReportView({
                         type="datetime-local"
                         value={observedAtLocal}
                         onChange={(e) => setObservedAtLocal(e.target.value)}
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       />
                     </div>
                   </div>
@@ -1093,7 +1330,7 @@ export function RegisterReportView({
                         onChange={(e) =>
                           setFootTraffic((e.target.value as FootTraffic) || undefined)
                         }
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       >
                         <option value="">未指定</option>
                         {Object.entries(FOOT_TRAFFIC_LABELS).map(([k, label]) => (
@@ -1110,7 +1347,7 @@ export function RegisterReportView({
                       <select
                         value={cleanupState}
                         onChange={(e) => setCleanupState(e.target.value as CleanupState)}
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                        className="w-full px-3 min-h-[44px] text-base sm:text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                       >
                         {Object.entries(CLEANUP_STATE_LABELS).map(([k, label]) => (
                           <option key={k} value={k}>
@@ -1121,42 +1358,42 @@ export function RegisterReportView({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-4 text-xs text-slate-700">
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 sm:gap-4 text-xs text-slate-700">
+                    <label className="inline-flex items-center gap-2 px-3 min-h-[44px] sm:px-0 rounded-xl border border-slate-200 sm:border-0 bg-slate-50/70 sm:bg-transparent cursor-pointer">
                       <input
                         type="checkbox"
                         checked={Boolean(nearDrain)}
                         onChange={(e) => setNearDrain(e.target.checked)}
-                        className="rounded border-slate-300 text-teal-700"
+                        className="w-4 h-4 rounded border-slate-300 text-teal-700"
                       />
-                      排水溝・水辺付近
+                      <span>排水溝・水辺付近</span>
                     </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <label className="inline-flex items-center gap-2 px-3 min-h-[44px] sm:px-0 rounded-xl border border-slate-200 sm:border-0 bg-slate-50/70 sm:bg-transparent cursor-pointer">
                       <input
                         type="checkbox"
                         checked={Boolean(hasShrubs)}
                         onChange={(e) => setHasShrubs(e.target.checked)}
-                        className="rounded border-slate-300 text-teal-700"
+                        className="w-4 h-4 rounded border-slate-300 text-teal-700"
                       />
-                      草むら・植え込み
+                      <span>草むら・植え込み</span>
                     </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <label className="inline-flex items-center gap-2 px-3 min-h-[44px] sm:px-0 rounded-xl border border-slate-200 sm:border-0 bg-slate-50/70 sm:bg-transparent cursor-pointer">
                       <input
                         type="checkbox"
                         checked={Boolean(hasFence)}
                         onChange={(e) => setHasFence(e.target.checked)}
-                        className="rounded border-slate-300 text-teal-700"
+                        className="w-4 h-4 rounded border-slate-300 text-teal-700"
                       />
-                      フェンス・壁際
+                      <span>フェンス・壁際</span>
                     </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <label className="inline-flex items-center gap-2 px-3 min-h-[44px] sm:px-0 rounded-xl border border-slate-200 sm:border-0 bg-slate-50/70 sm:bg-transparent cursor-pointer">
                       <input
                         type="checkbox"
                         checked={hasTrashBin === false}
                         onChange={(e) => setHasTrashBin(e.target.checked ? false : undefined)}
-                        className="rounded border-slate-300 text-teal-700"
+                        className="w-4 h-4 rounded border-slate-300 text-teal-700"
                       />
-                      近くにゴミ箱なし
+                      <span>近くにゴミ箱なし</span>
                     </label>
                   </div>
 
@@ -1168,7 +1405,7 @@ export function RegisterReportView({
                       value={comment}
                       onChange={(e) => setComment(e.target.value)}
                       placeholder="気づいたこと（任意）"
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
+                      className="w-full px-3 py-2.5 text-base sm:text-sm border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-teal-700"
                     />
                   </div>
                 </div>
@@ -1191,11 +1428,11 @@ export function RegisterReportView({
             </div>
           )}
 
-          {/* Clean Bottom Submit Bar */}
-          <div className="sticky bottom-16 md:bottom-3 z-30 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-4 py-2.5 shadow-sm">
+          {/* Clean Safe-Area Bottom Submit Bar */}
+          <div className="sticky sticky-above-mobile-nav z-30 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-3.5 sm:px-4 py-2.5 shadow-md">
             <div className="flex items-center justify-between gap-3">
               {!editingReport ? (
-                <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none whitespace-nowrap">
+                <label className="inline-flex items-center gap-2 min-h-[44px] text-xs font-medium text-slate-700 cursor-pointer select-none whitespace-nowrap">
                   <input
                     type="checkbox"
                     checked={continueAfterSubmit}
@@ -1208,26 +1445,32 @@ export function RegisterReportView({
                 <span className="text-xs text-slate-500">内容を編集しています</span>
               )}
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className={`inline-flex items-center justify-center gap-1.5 px-6 min-h-[46px] text-sm font-bold rounded-xl transition-colors whitespace-nowrap shrink-0 ${
-                  isReadyToSubmit
-                    ? 'bg-teal-700 hover:bg-teal-800 text-white'
-                    : 'bg-slate-900 hover:bg-slate-800 text-white'
-                }`}
-              >
-                <Save className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>
-                  {submitting
-                    ? '保存中…'
-                    : editingReport
-                      ? '変更を保存'
-                      : continueAfterSubmit
-                        ? '保存して次へ'
-                        : '保存する'}
-                </span>
-              </button>
+              {isReadyToSubmit ? (
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="inline-flex items-center justify-center gap-1.5 px-6 min-h-[48px] text-sm font-bold rounded-xl bg-teal-700 hover:bg-teal-800 active:scale-[0.98] text-white transition-all whitespace-nowrap shrink-0"
+                >
+                  <Save className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {submitting
+                      ? '保存中…'
+                      : editingReport
+                        ? '変更を保存'
+                        : continueAfterSubmit
+                          ? '保存して次へ'
+                          : '保存する'}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={scrollToFirstMissing}
+                  className="inline-flex items-center justify-center gap-1.5 px-5 min-h-[48px] text-xs sm:text-sm font-bold rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white transition-all whitespace-nowrap shrink-0 tabular-nums"
+                >
+                  <span>あと{missingCount}項目を選択</span>
+                </button>
+              )}
             </div>
             {Object.keys(submitErrors).length > 0 && (
               <div className="mt-2 pt-2 border-t border-rose-100 flex items-center justify-between gap-2 text-xs text-rose-600 font-medium">
@@ -1236,9 +1479,9 @@ export function RegisterReportView({
                   type="button"
                   onClick={() => setSubmitErrors({})}
                   aria-label="閉じる"
-                  className="text-rose-400 hover:text-rose-600"
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center text-rose-400 hover:text-rose-600"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             )}

@@ -182,6 +182,17 @@ export function BulkPhotoRegister({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [recentlySaved, setRecentlySaved] = useState<LitterReport[]>([]);
   const [zoomedImage, setZoomedImage] = useState<{ url: string; title: string } | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 639px)');
+    const sync = () => setIsMobileViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -773,8 +784,8 @@ export function BulkPhotoRegister({
       />
 
       {/* Compact Default Location Bar */}
-      <section className="bg-white border border-slate-200 rounded-2xl px-4 py-3 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <section className="bg-white border border-slate-200 rounded-2xl px-3.5 sm:px-4 py-2.5 sm:py-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 text-xs">
             <div className="font-semibold text-slate-900 truncate">
               {nearestArea?.name ?? '調査エリア'}
@@ -782,8 +793,8 @@ export function BulkPhotoRegister({
                 <span className="font-normal text-slate-500"> · {locationNote}</span>
               ) : null}
             </div>
-            <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-              基準位置 {defaultLat.toFixed(5)}, {defaultLng.toFixed(5)}
+            <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
+              {defaultLat.toFixed(5)}, {defaultLng.toFixed(5)}
               <span className="hidden sm:inline"> · 写真にGPS情報がある場合は自動で優先されます</span>
             </div>
           </div>
@@ -792,18 +803,18 @@ export function BulkPhotoRegister({
               type="button"
               onClick={handleRefreshGps}
               disabled={locating}
-              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 active:scale-95 disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
             >
-              <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
+              <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>{locating ? '取得中…' : '現在地'}</span>
             </button>
             <button
               type="button"
               onClick={() => setShowLocationMap((v) => !v)}
-              className="inline-flex items-center gap-1 px-3 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-3 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 active:scale-95 rounded-xl transition-all whitespace-nowrap"
             >
-              <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{showLocationMap ? '地図を閉じる' : '地図で指定'}</span>
+              <MapPin className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{showLocationMap ? '閉じる' : '地図'}</span>
             </button>
           </div>
         </div>
@@ -812,7 +823,7 @@ export function BulkPhotoRegister({
           <div className="space-y-1">
             <div
               ref={mapContainerRef}
-              className="w-full h-48 rounded-xl overflow-hidden border border-slate-200 z-0"
+              className="w-full h-52 rounded-xl overflow-hidden border border-slate-200 z-0"
             />
             <p className="text-[11px] text-slate-500">
               地図をタップまたはピンを動かして、位置情報がない写真の基準地点を指定できます。
@@ -840,34 +851,36 @@ export function BulkPhotoRegister({
         }`}
       >
         {items.length === 0 ? (
-          <div className="px-5 py-8 sm:py-10 text-center space-y-5">
-            <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-700 mx-auto flex items-center justify-center">
-              <Images className="w-6 h-6" aria-hidden="true" />
-            </div>
+          <div className="px-4 py-6 sm:px-6 sm:py-10 text-center space-y-4 sm:space-y-5">
             <div className="max-w-md mx-auto space-y-1.5">
               <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                ゴミの写真をまとめて選ぶだけ
+                撮る・選ぶだけでAIが自動記録
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                1回あたり最大{MAX_BATCH_PHOTOS}枚まで一括読み込みできます（快適目安：10〜{RECOMMENDED_BATCH_PHOTOS}枚・同じ画像は自動除外）。AIが種類・場所・回収規模（ゴミ袋換算）と撮影距離を自動で分析し、修正が必要なときだけ「編集」から変更できます。
+                <span className="sm:hidden">
+                  カメラで撮影するかアルバムからまとめて選ぶと、種類・場所・量を自動で入力します（最大{MAX_BATCH_PHOTOS}枚）。
+                </span>
+                <span className="hidden sm:inline">
+                  1回あたり最大{MAX_BATCH_PHOTOS}枚まで一括読み込みできます（快適目安：10〜{RECOMMENDED_BATCH_PHOTOS}枚・同じ画像は自動除外）。AIが種類・場所・回収規模（ゴミ袋換算）と撮影距離を自動で分析し、修正が必要なときだけ「編集」から変更できます。
+                </span>
               </p>
             </div>
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => galleryInputRef.current?.click()}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 min-h-[48px] text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap"
-              >
-                <Images className="w-4 h-4 shrink-0" aria-hidden="true" />
-                写真をまとめて選ぶ
-              </button>
+            <div className="grid grid-cols-1 sm:flex sm:flex-row sm:items-center sm:justify-center gap-2.5">
               <button
                 type="button"
                 onClick={() => cameraInputRef.current?.click()}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 min-h-[48px] text-sm font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap"
+                className="sm:order-2 w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 min-h-[54px] sm:min-h-[48px] text-sm font-bold text-white sm:text-slate-800 bg-teal-700 hover:bg-teal-800 sm:bg-slate-100 sm:hover:bg-slate-200 active:scale-[0.98] rounded-xl transition-all whitespace-nowrap"
               >
-                <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
-                カメラで撮影
+                <Camera className="w-5 h-5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+                カメラで撮影する
+              </button>
+              <button
+                type="button"
+                onClick={() => galleryInputRef.current?.click()}
+                className="sm:order-1 w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 min-h-[52px] sm:min-h-[48px] text-sm font-bold text-teal-900 sm:text-white bg-teal-50 border border-teal-200 sm:border-transparent hover:bg-teal-100 sm:bg-teal-700 sm:hover:bg-teal-800 active:scale-[0.98] rounded-xl transition-all whitespace-nowrap"
+              >
+                <Images className="w-5 h-5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
+                写真をまとめて選ぶ
               </button>
             </div>
             <p className="text-[11px] text-slate-400 hidden sm:block">
@@ -875,29 +888,29 @@ export function BulkPhotoRegister({
             </p>
           </div>
         ) : (
-          <div className="px-4 py-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={items.length >= MAX_BATCH_PHOTOS}
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] text-xs font-bold text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap"
-                >
-                  <Images className="w-3.5 h-3.5" aria-hidden="true" />
-                  写真をさらに追加
-                </button>
+          <div className="px-3.5 sm:px-4 py-3 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
                 <button
                   type="button"
                   disabled={items.length >= MAX_BATCH_PHOTOS}
                   onClick={() => cameraInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] disabled:opacity-50 rounded-xl transition-all whitespace-nowrap"
                 >
-                  <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                  <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
                   カメラで追加
                 </button>
+                <button
+                  type="button"
+                  disabled={items.length >= MAX_BATCH_PHOTOS}
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] text-xs font-bold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 active:scale-[0.98] disabled:opacity-50 rounded-xl transition-all whitespace-nowrap"
+                >
+                  <Images className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  写真を追加
+                </button>
               </div>
-              <div className="flex items-center gap-3 text-xs text-slate-600 tabular-nums">
+              <div className="flex items-center justify-between sm:justify-end gap-3 text-xs text-slate-600 tabular-nums">
                 <span>
                   {summary.processing > 0
                     ? `AI分析中 ${completedCount}/${summary.total}枚`
@@ -906,7 +919,7 @@ export function BulkPhotoRegister({
                 <button
                   type="button"
                   onClick={handleClearQueue}
-                  className="text-xs font-medium text-slate-400 hover:text-rose-600 transition-colors whitespace-nowrap"
+                  className="min-h-[36px] px-2 text-xs font-medium text-slate-500 hover:text-rose-600 transition-colors whitespace-nowrap"
                 >
                   すべてクリア
                 </button>
@@ -917,20 +930,19 @@ export function BulkPhotoRegister({
             {summary.processing > 0 && (
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 text-teal-800 font-semibold tabular-nums">
+                  <div className="flex items-center gap-2 text-teal-800 font-semibold tabular-nums min-w-0">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                    <span>
-                      順番に圧縮・AI分析しています（{completedCount} / {summary.total}枚 ·{' '}
-                      {progressPct}%）
+                    <span className="truncate">
+                      AI分析中（{completedCount}/{summary.total}枚 · {progressPct}%）
                     </span>
                   </div>
                   <button
                     type="button"
                     onClick={handleStopProcessing}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1 px-3 min-h-[36px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
                     <Square className="w-3 h-3" aria-hidden="true" />
-                    分析を中止
+                    中止
                   </button>
                 </div>
                 <div
@@ -1102,12 +1114,12 @@ export function BulkPhotoRegister({
                           <span>分析できませんでした</span>
                         </div>
                         <p className="text-xs text-slate-600">{item.errorMessage}</p>
-                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
                           {(item.photoBlob || rawFilesRef.current.has(item.id)) && (
                             <button
                               type="button"
                               onClick={() => void handleRetryClassify(item)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-teal-700 hover:text-teal-900"
+                              className="inline-flex items-center gap-1 px-3 min-h-[40px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-lg"
                             >
                               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                               再分析
@@ -1118,13 +1130,17 @@ export function BulkPhotoRegister({
                             onClick={() =>
                               setItems((prev) =>
                                 prev.map((it) =>
-                                  it.id === item.id ? { ...it, isEditing: true } : it,
+                                  it.id === item.id
+                                    ? { ...it, isEditing: true }
+                                    : isMobileViewport
+                                      ? { ...it, isEditing: false }
+                                      : it,
                                 ),
                               )
                             }
-                            className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2"
+                            className="inline-flex items-center px-3 min-h-[40px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
                           >
-                            手動で設定する
+                            手動で設定
                           </button>
                         </div>
                       </div>
@@ -1267,7 +1283,7 @@ export function BulkPhotoRegister({
                       </>
                     )}
 
-                    {/* Mobile Compact Action Row */}
+                    {/* Mobile Compact Action Row (>=44px touch targets) */}
                     {!isProcessing && (
                       <div className="flex sm:hidden items-center justify-between gap-2 pt-2">
                         <button
@@ -1275,26 +1291,28 @@ export function BulkPhotoRegister({
                           onClick={() =>
                             setItems((prev) =>
                               prev.map((it) =>
-                                it.id === item.id ? { ...it, isEditing: !it.isEditing } : it,
+                                it.id === item.id
+                                  ? { ...it, isEditing: !it.isEditing }
+                                  : { ...it, isEditing: false },
                               ),
                             )
                           }
                           aria-expanded={item.isEditing}
                           aria-label={`${idx + 1}件目を${item.isEditing ? '閉じる' : '編集'}`}
-                          className={`inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                          className={`inline-flex items-center gap-1.5 px-4 min-h-[44px] rounded-xl text-xs font-semibold active:scale-95 transition-all whitespace-nowrap ${
                             item.isEditing
                               ? 'bg-slate-900 text-white'
                               : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                         >
                           <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>{item.isEditing ? '編集を閉じる' : '編集'}</span>
+                          <span>{item.isEditing ? '編集中' : '内容を編集'}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => handleRemoveItem(item.id)}
                           aria-label={`${idx + 1}件目をリストから削除`}
-                          className="w-9 h-9 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition-colors"
+                          className="w-11 h-11 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 active:scale-95 flex items-center justify-center transition-all"
                         >
                           <Trash2 className="w-4 h-4" aria-hidden="true" />
                         </button>
@@ -1337,11 +1355,12 @@ export function BulkPhotoRegister({
                   </div>
                 </div>
 
-                {/* Expandable Detailed Editor — ONLY shown when 編集 is pressed */}
+                {/* Expandable Detailed Editor — Bottom Sheet on Mobile, Inline on Desktop */}
                 {item.isEditing && (
                   <BatchItemEditor
                     item={item}
                     areas={areas}
+                    presentation={isMobileViewport ? 'sheet' : 'inline'}
                     onPatchDraft={(patch, field) =>
                       setItems((prev) =>
                         prev.map((it) =>
@@ -1400,43 +1419,54 @@ export function BulkPhotoRegister({
         </div>
       )}
 
-      {/* Batch Save Primary Action Bar (allows partial save while remaining photos analyze!) */}
+      {/* Batch Save Primary Action Bar (safe-area aware, allows partial save & quick camera add) */}
       {items.length > 0 && (
         <div
           className={`${
-            items.some((it) => it.isEditing)
+            !isMobileViewport && items.some((it) => it.isEditing)
               ? 'relative'
-              : 'sticky bottom-[68px] md:bottom-4 z-20'
-          } bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-3.5 py-2.5 sm:p-3.5 shadow-sm flex items-center justify-between gap-3`}
+              : 'sticky sticky-above-mobile-nav z-20'
+          } bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl px-3 py-2.5 sm:p-3.5 shadow-md flex items-center justify-between gap-2.5`}
         >
-          <div className="text-xs text-slate-600 tabular-nums min-w-0 truncate">
-            {summary.processing > 0 ? (
-              <span>
-                分析済 <strong className="text-slate-900">{summary.readyToSave}件</strong> · 残り{' '}
-                {summary.processing}枚
-              </span>
-            ) : (
-              <span>
-                <strong className="text-slate-900">{summary.readyToSave}件</strong>
-                {summary.withPhotoToSave > 0 ? `（写真${summary.withPhotoToSave}枚）` : ''}
-                {summary.total > summary.readyToSave
-                  ? ` · 対象外${summary.total - summary.readyToSave}`
-                  : ''}
-              </span>
-            )}
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              disabled={items.length >= MAX_BATCH_PHOTOS}
+              onClick={() => cameraInputRef.current?.click()}
+              aria-label="カメラで写真をさらに追加"
+              className="sm:hidden w-11 h-11 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 disabled:opacity-40 text-slate-700 flex items-center justify-center shrink-0"
+            >
+              <Camera className="w-5 h-5" aria-hidden="true" />
+            </button>
+            <div className="text-xs text-slate-600 tabular-nums min-w-0 truncate">
+              {summary.processing > 0 ? (
+                <span>
+                  分析済 <strong className="text-slate-900">{summary.readyToSave}件</strong> · 残
+                  {summary.processing}
+                </span>
+              ) : (
+                <span>
+                  <strong className="text-slate-900">{summary.readyToSave}件</strong>
+                  {summary.withPhotoToSave > 0 ? `（写真${summary.withPhotoToSave}）` : ''}
+                  {summary.total > summary.readyToSave
+                    ? ` · 対象外${summary.total - summary.readyToSave}`
+                    : ''}
+                </span>
+              )}
+            </div>
           </div>
           <button
             type="button"
             disabled={savableItems.length === 0 || savingBatch}
             onClick={() => void handleSaveAll()}
-            className="inline-flex items-center justify-center gap-2 px-4 sm:px-6 min-h-[44px] sm:min-h-[48px] text-xs sm:text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-2 px-4 sm:px-6 min-h-[46px] sm:min-h-[48px] text-xs sm:text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 rounded-xl transition-all whitespace-nowrap shrink-0"
           >
             {savingBatch ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 <span className="tabular-nums">
                   {saveProgress
-                    ? `登録中 ${saveProgress.done}/${saveProgress.total}件…`
+                    ? `登録中 ${saveProgress.done}/${saveProgress.total}`
                     : '登録中…'}
                 </span>
               </>
@@ -1445,10 +1475,10 @@ export function BulkPhotoRegister({
                 <Save className="w-4 h-4" aria-hidden="true" />
                 <span>
                   {summary.processing > 0
-                    ? `完了分 ${savableItems.length}件を先に登録`
+                    ? `完了${savableItems.length}件を登録`
                     : savableItems.length === 1
                       ? '1件を登録する'
-                      : `${savableItems.length}件をまとめて登録する`}
+                      : `${savableItems.length}件を登録`}
                 </span>
               </>
             )}
@@ -1532,7 +1562,7 @@ export function BulkPhotoRegister({
                         await onUndoReport(rep.id);
                         setRecentlySaved((prev) => prev.filter((r) => r.id !== rep.id));
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 min-h-[36px] text-[11px] font-semibold text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1 px-3 min-h-[44px] text-xs font-semibold text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-xl transition-colors whitespace-nowrap shrink-0"
                     >
                       <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
                       取消

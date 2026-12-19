@@ -42,11 +42,12 @@ service cloud.firestore {
     // Validation Blueprint: Public User Profile (No PII)
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'anonymousId', 'role', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'anonymousId', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'anonymousId', 'role', 'preferAnonymousRanking', 'createdAt']) &&
         isValidId(data.uid) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
         data.anonymousId is string && data.anonymousId.size() >= 4 && data.anonymousId.size() <= 32 && data.anonymousId.matches('^[A-Z0-9\\-]+$') &&
         data.role in ['participant', 'admin'] &&
+        (!('preferAnonymousRanking' in data) || data.preferAnonymousRanking is bool) &&
         data.createdAt is timestamp;
     }
 
@@ -263,8 +264,8 @@ service cloud.firestore {
         incoming().anonymousId == existing().anonymousId &&
         incoming().createdAt == existing().createdAt &&
         (
-          (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName'])) ||
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role']))
+          (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferAnonymousRanking'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'preferAnonymousRanking']))
         );
       allow delete: if isAdmin() && isValidId(userId);
 

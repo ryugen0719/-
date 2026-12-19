@@ -14,6 +14,12 @@
 
   body {
     overflow-x: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  [role="button"] {
+    touch-action: manipulation;
   }
 }
 
@@ -21,9 +27,24 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Safe area bottom padding for mobile bottom navigation */
+/* Safe area bottom padding for mobile bottom navigation & bottom sheets */
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-sheet-safe {
+  padding-bottom: calc(0.875rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* Sticky action bar positioned cleanly above the 64px mobile bottom nav + safe area */
+.sticky-above-mobile-nav {
+  bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 768px) {
+  .sticky-above-mobile-nav {
+    bottom: 1rem;
+  }
 }
 
 /* Leaflet map container clean styling */

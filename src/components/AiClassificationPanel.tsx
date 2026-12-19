@@ -167,7 +167,7 @@ export function AiClassificationPanel({
             onClick={triggerPicker}
             disabled={busy}
             data-testid={`${inputId}-trigger`}
-            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 min-h-[48px] text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap"
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 min-h-[48px] text-xs sm:text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
           >
             {busy ? (
               <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
@@ -181,7 +181,7 @@ export function AiClassificationPanel({
                   ? 'AI判定中…'
                   : photoPreviewUrl
                     ? '撮り直す'
-                    : '写真を撮って判定'}
+                    : '撮影して判定'}
             </span>
           </button>
 
@@ -190,7 +190,7 @@ export function AiClassificationPanel({
             onClick={triggerGalleryPicker}
             disabled={busy}
             data-testid={`${inputId}-gallery-trigger`}
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[48px] text-sm font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 disabled:opacity-60 rounded-xl transition-colors whitespace-nowrap"
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[48px] text-xs sm:text-sm font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 active:scale-[0.98] border border-teal-200 disabled:opacity-60 rounded-xl transition-all whitespace-nowrap"
           >
             <Images className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>写真を選ぶ</span>
@@ -201,7 +201,7 @@ export function AiClassificationPanel({
               type="button"
               onClick={onRemovePhotoOnly}
               aria-label="添付写真を外す"
-              className="min-w-[48px] min-h-[48px] flex items-center justify-center text-slate-500 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 rounded-xl transition-colors shrink-0"
+              className="min-w-[48px] min-h-[48px] flex items-center justify-center text-slate-500 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 active:scale-95 rounded-xl transition-all shrink-0"
             >
               <Trash2 className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -400,7 +400,7 @@ export function AiClassificationPanel({
                       <button
                         type="button"
                         onClick={() => onApplyRunnerUp(field, decision.runnerUp!.value)}
-                        className="inline-flex items-center px-3 min-h-[38px] text-[11px] font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap tabular-nums"
+                        className="inline-flex items-center px-3 min-h-[44px] text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-xl transition-colors whitespace-nowrap tabular-nums"
                       >
                         {labelForFieldValue(field, decision.runnerUp.value)}に変更（
                         {formatConfidencePercent(decision.runnerUp.probability)}）
@@ -429,7 +429,7 @@ export function AiClassificationPanel({
             <button
               type="button"
               onClick={onRetryClassify}
-              className="inline-flex items-center justify-center gap-1 px-3 min-h-[40px] text-xs font-bold text-rose-900 bg-white border border-rose-300 hover:bg-rose-100 rounded-lg shrink-0 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-3.5 min-h-[44px] text-xs font-bold text-rose-900 bg-white border border-rose-300 hover:bg-rose-100 rounded-xl shrink-0 whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
               <span>再判定</span>

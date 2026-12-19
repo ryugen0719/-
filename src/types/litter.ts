@@ -146,6 +146,7 @@ export interface UserProfile {
   displayName: string;
   anonymousId: string;
   role: UserRole;
+  preferAnonymousRanking?: boolean;
   email?: string;
   createdAt: string;
 }

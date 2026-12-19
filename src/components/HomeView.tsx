@@ -4,7 +4,9 @@ import {
   BarChart3,
   Footprints,
   MapPin,
+  Medal,
   PlusCircle,
+  Trophy,
   Waves,
 } from 'lucide-react';
 import {
@@ -17,8 +19,13 @@ import {
   type NavTab,
   type SurveyArea,
   type SurveySession,
+  type UserProfile,
 } from '../types/litter';
 import { computeAnalyticsSummary } from '../utils/litterAnalytics';
+import {
+  computeCommunityRanking,
+  resolveParticipantLabel,
+} from '../utils/ranking';
 import { formatWalkDistance, type WalkedTrack } from '../utils/walkedTracks';
 import { CategoryIcon, MicroSpotIcon } from './CategoryIcon';
 import { ReportImage } from './ReportImage';
@@ -28,7 +35,10 @@ interface HomeViewProps {
   areas: SurveyArea[];
   sessions: SurveySession[];
   walkedTracks?: WalkedTrack[];
+  currentUserId?: string;
+  currentUserProfile?: UserProfile | null;
   onNavigate: (tab: NavTab) => void;
+  onOpenRanking?: () => void;
   onStartSurvey: () => void;
   onSelectReport: (report: LitterReport) => void;
   onFocusLocationOnMap: (lat: number, lng: number) => void;
@@ -40,7 +50,10 @@ export function HomeView({
   areas,
   sessions,
   walkedTracks = [],
+  currentUserId = 'local-participant',
+  currentUserProfile = null,
   onNavigate,
+  onOpenRanking,
   onStartSurvey,
   onSelectReport,
   onFocusLocationOnMap,
@@ -55,6 +68,29 @@ export function HomeView({
     () => walkedTracks.reduce((sum, t) => sum + (t.distanceMeters || 0), 0),
     [walkedTracks],
   );
+
+  const rankingPreview = useMemo(() => {
+    const monthly = computeCommunityRanking({
+      reports,
+      walkedTracks,
+      period: 'month',
+      metric: 'overall',
+      currentUserId,
+      currentUserProfile,
+    });
+    if (monthly.entries.length > 0) {
+      return { label: '今月のランキング', data: monthly };
+    }
+    const allTime = computeCommunityRanking({
+      reports,
+      walkedTracks,
+      period: 'all',
+      metric: 'overall',
+      currentUserId,
+      currentUserProfile,
+    });
+    return { label: '全期間のランキング', data: allTime };
+  }, [reports, walkedTracks, currentUserId, currentUserProfile]);
 
   const recentReports = useMemo(
     () =>
@@ -137,6 +173,107 @@ export function HomeView({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Community Ranking Preview Band */}
+      <section
+        data-testid="home-ranking-preview"
+        className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Trophy className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                {rankingPreview.label} Top 3
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {rankingPreview.data.currentUserEntry
+                  ? `あなたは現在 ${rankingPreview.data.currentUserEntry.rank}位（${rankingPreview.data.currentUserEntry.score.toLocaleString()} pt） · ${rankingPreview.data.nextRankGap.summaryText}`
+                  : '記録件数・歩いた調査距離・活動日数から総合スコアを集計しています。'}
+              </p>
+            </div>
+          </div>
+          {onOpenRanking && (
+            <button
+              type="button"
+              data-testid="home-open-ranking-btn"
+              onClick={onOpenRanking}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              ランキングをすべて見る
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        {rankingPreview.data.entries.length === 0 ? (
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 text-xs text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span>まだ順位データがありません。ゴミ記録や通った道の記録を始めるとランキングと実績バッジが開放されます。</span>
+            {onOpenRanking && (
+              <button
+                type="button"
+                onClick={onOpenRanking}
+                className="self-start sm:self-auto text-xs font-semibold text-teal-700 hover:underline whitespace-nowrap shrink-0"
+              >
+                バッジ一覧を見る →
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {rankingPreview.data.entries.slice(0, 3).map((entry) => {
+              const name = resolveParticipantLabel(
+                entry,
+                'nickname',
+                Boolean(currentUserProfile?.preferAnonymousRanking),
+              );
+              const isFirst = entry.rank === 1;
+              return (
+                <button
+                  key={entry.userId}
+                  type="button"
+                  onClick={onOpenRanking}
+                  className={`text-left p-3.5 rounded-xl border transition-colors ${
+                    entry.isCurrentUser
+                      ? 'bg-teal-50/60 border-teal-300 hover:border-teal-400'
+                      : 'bg-slate-50/70 border-slate-200/80 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs font-bold tabular-nums ${
+                        isFirst
+                          ? 'text-amber-700'
+                          : entry.rank === 2
+                            ? 'text-slate-700'
+                            : 'text-orange-800'
+                      }`}
+                    >
+                      {isFirst ? (
+                        <Trophy className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Medal className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      {entry.rank}位
+                    </span>
+                    <span className="text-sm font-bold text-slate-900 tabular-nums">
+                      {entry.score.toLocaleString()} pt
+                    </span>
+                  </div>
+                  <div className="text-sm font-bold text-slate-900 truncate mt-1.5">
+                    {name}
+                    {entry.isCurrentUser ? '（あなた）' : ''}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-1 tabular-nums truncate">
+                    記録 {entry.reportCount}件 · {formatWalkDistance(entry.walkedMeters)} ·{' '}
+                    {entry.activeDays}日
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Main Grid: Category + Micro-Spot Breakdown & Hotspots */}
